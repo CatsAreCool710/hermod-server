@@ -37,7 +37,9 @@ pub mod restart;
 pub mod rooms;
 pub mod settings;
 mod throttle;
+pub mod voice_timing;
 pub mod waiting;
+use voice_timing::{Stage, Start};
 pub mod web_api;
 
 /// Said to an account that makes invite links or contact links faster
@@ -983,6 +985,8 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
                 },
                 _ = ping.tick() => Message::Ping(Default::default()),
             };
+            let sending = Start::now();
+            let audio = matches!(msg, Message::Binary(_));
             // A client that stops reading fills the socket's buffers; it is
             // let go rather than waited on for ever, and at once if its
             // queue runs over meanwhile.
@@ -993,6 +997,13 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
                     return;
                 }
             };
+            if audio {
+                if matches!(sent, Ok(Ok(()))) {
+                    sending.record(Stage::WebSocket);
+                } else {
+                    Stage::SendFailed.count();
+                }
+            }
             match sent {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => break,
@@ -1250,14 +1261,19 @@ pub(crate) async fn run_session(
             Inbound::Binary(bytes, read) => {
                 // Faster than anyone talks: dropped. A burst after a
                 // stall, as the network hands over what it held, is not.
-                if state.throttle.frame(user_id)
-                    && !state.hub.lock().audio(conn, &bytes)
+                Start::since(read).record(Stage::InputQueue);
+                if !state.throttle.frame(user_id) {
+                    Stage::RateLimited.count();
+                } else if !state.hub.lock().audio(conn, &bytes)
                     && !state
                         .federation
                         .as_ref()
                         .is_some_and(|f| f.audio(&state, room_conn, &bytes))
                 {
-                    state.rooms.lock().audio(room_conn, &bytes, read);
+                    let lock = Start::now();
+                    let mut rooms = state.rooms.lock();
+                    lock.record(Stage::AudioLock);
+                    rooms.audio(room_conn, &bytes, read);
                 }
             }
             Inbound::Alive => {}

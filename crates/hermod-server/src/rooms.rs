@@ -28,6 +28,7 @@ use crate::AppState;
 use crate::db::Window;
 use crate::history::{self, Recording};
 use crate::hub::{OutTx, Outbound};
+use crate::voice_timing::{Stage, Start};
 
 pub type RoomConnId = u64;
 
@@ -1695,6 +1696,7 @@ impl Rooms {
         {
             if let Some(c) = self.conns.get_mut(&conn) {
                 c.voice_timing.dropped += 1;
+                Stage::RejectedFrame.count();
             }
             return;
         }
@@ -1738,6 +1740,7 @@ impl Rooms {
         if let Some(c) = self.conns.get_mut(&conn) {
             c.voice_packets.record(up.seq);
             c.voice_timing.passed(read, bytes);
+            Start::since(read).record(Stage::Forward);
         }
     }
 
@@ -4054,6 +4057,8 @@ async fn handle_inner(
             admin,
             owner,
         } => {
+            Stage::Requested.count();
+            let grant = Start::now();
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
                     room: Some(room),
@@ -4085,8 +4090,12 @@ async fn handle_inner(
                 return Ok(paused(&room, "talk_start"));
             };
             let listening = {
+                let lock = Start::now();
                 let mut rooms = state.rooms.lock();
+                lock.record(Stage::FloorLock);
+                let check = Start::now();
                 rooms.stop_paused();
+                check.record(Stage::CheckPaused);
                 let Some(accepted) = permit.send(|| {
                     rooms.talk_start(conn, &room, &permit, note, takeover, owner, quality, limits)
                 }) else {
@@ -4096,7 +4105,10 @@ async fn handle_inner(
                 accepted
             };
             if let Some(listening) = listening {
+                grant.record(Stage::Grant);
+                let activity = Start::now();
                 db.note_said(&permit, history::now()).await?;
+                activity.record(Stage::Activity);
                 // The servers that follow the room wake their own
                 // people's devices.
                 if let Some(federation) = &state.federation
@@ -4767,6 +4779,8 @@ async fn handle_inner(
                 return Ok(());
             };
             let limit = limit.clamp(1, MAX_HISTORY_BATCH);
+            #[cfg(feature = "voice-timing")]
+            crate::voice_timing::HISTORY.notify_waiters();
             let (messages, more) = db.history(&room, after, limit, window).await?;
             send(RoomEvent::History {
                 room,

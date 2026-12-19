@@ -44,6 +44,7 @@ use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 use tracing::Instrument;
 
 use crate::hub::{Outbound, out_queue};
+use crate::voice_timing::{Stage, Start};
 use crate::{AppState, INBOUND_QUEUE, Inbound, LOGIN_TIMEOUT, QuicConfig, run_session};
 
 /// The settings the certificate and its key are kept under (DER, base64).
@@ -434,19 +435,29 @@ async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, sl
                     Outbound::Binary(ref audio) | Outbound::EchoLast(ref audio, _) => {
                         // Too large for a datagram, or the client takes none:
                         // on the stream.
+                        let handoff = Start::now();
                         match out_conn.send_datagram(audio.clone()) {
                             Ok(()) => {
+                                handoff.record(Stage::Datagram);
                                 if let Outbound::EchoLast(_, sent) = out {
                                     let _ = sent.send(tokio::time::Instant::now());
                                 }
                                 true
                             }
-                            Err(_) => tokio::time::timeout(
-                                write_timeout,
-                                frames.send(frame(FRAME_BINARY, audio)),
-                            )
-                            .await
-                            .is_ok_and(|r| r.is_ok()),
+                            Err(_) => {
+                                let sent = tokio::time::timeout(
+                                    write_timeout,
+                                    frames.send(frame(FRAME_BINARY, audio)),
+                                )
+                                .await
+                                .is_ok_and(|r| r.is_ok());
+                                if sent {
+                                    handoff.record(Stage::StreamFallback);
+                                } else {
+                                    Stage::SendFailed.count();
+                                }
+                                sent
+                            }
                         }
                     }
                     Outbound::Close | Outbound::GoingAway => false,

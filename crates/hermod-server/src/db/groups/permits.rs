@@ -185,13 +185,20 @@ impl Db {
         let Some(s) = session.filter(|s| s.binding().challenge.room == room) else {
             return Ok(None);
         };
+        use crate::voice_timing::{Stage, Start};
+        #[cfg(not(feature = "voice-timing"))]
         let mut tx = self.begin_write().await?;
+        #[cfg(feature = "voice-timing")]
+        let mut tx = self.begin_permit_write().await?;
+        let held = Start::now();
         if directory(&mut tx, user, s).await?.is_none() {
             return Ok(None);
         }
+        let group = Start::now();
         let Some(live) = live::Live::load(&mut tx, room).await? else {
             return Ok(None);
         };
+        group.record(Stage::LoadGroup);
         let mut check = live.head.attempt.clone();
         check.operation = Operation::Renew;
         check.control_revision = live.at.control_revision;
@@ -235,6 +242,7 @@ impl Db {
             s.binding().challenge.expires,
         );
         tx.commit().await?;
+        held.record(Stage::WriterHeld);
         Ok(Some(permit))
     }
 }

@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Add optional voice timing measurements for floor checks, database waits and frame delivery, including a history transfer and a held writer.
+
 - Tell each app the server's talk time limit at login (`talk_seconds` in `welcome`), so it offers no longer limit for a new channel.
 
 - Apply text and voice history limits in the write that stores each item. Skip idle history, announcement and report cleanup writes. Migration 0063 indexes each room's history by kind.

@@ -58,6 +58,14 @@ async fn servers(
     domains: &[&'static str],
     change: impl Fn(&str, &mut FederationSection),
 ) -> Vec<Server> {
+    servers_with_host(domains, change, None).await
+}
+
+async fn servers_with_host(
+    domains: &[&'static str],
+    change: impl Fn(&str, &mut FederationSection),
+    mut host: Option<Db>,
+) -> Vec<Server> {
     let mut listeners = Vec::new();
     for _ in domains {
         listeners.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
@@ -102,7 +110,10 @@ async fn servers(
             },
             ..Config::default()
         };
-        let db = Db::open_in_memory().await.unwrap();
+        let db = match host.take() {
+            Some(db) => db,
+            None => Db::open_in_memory().await.unwrap(),
+        };
         for name in ["Kim", "Sam", "Ana"] {
             db.create_user(name, PASSWORD).await.unwrap();
         }
@@ -3197,6 +3208,8 @@ async fn voice_latency_across_servers() {
         person.room.clear();
     }
 
+    #[cfg(feature = "voice-timing")]
+    hermod_server::voice_timing::summary();
     // The floor: from asking to being told it is given.
     let mut own = Vec::new();
     let mut across = Vec::new();
@@ -3210,6 +3223,11 @@ async fn voice_latency_across_servers() {
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
     }
+    #[cfg(feature = "voice-timing")]
+    println!(
+        "grant stages over {TURNS} turns each route\n{}",
+        hermod_server::voice_timing::summary()
+    );
     println!("floor, talker on the hub:            {}", spread(&mut own));
     println!(
         "floor, talker on another server:     {}",
@@ -3253,6 +3271,11 @@ async fn voice_latency_across_servers() {
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
 
+    #[cfg(feature = "voice-timing")]
+    println!(
+        "hub talker stages over {FRAMES} frames\n{}",
+        hermod_server::voice_timing::summary()
+    );
     // Sam talks on the second server.
     let (mut shortcut, mut up, mut two) = (Vec::new(), Vec::new(), Vec::new());
     sam.talk(&key, b"note", b"token").await;
@@ -3283,6 +3306,126 @@ async fn voice_latency_across_servers() {
         "frame, through the hub to a third server:        {}",
         spread(&mut two)
     );
+    #[cfg(feature = "voice-timing")]
+    println!(
+        "remote talker stages over {FRAMES} frames\n{}",
+        hermod_server::voice_timing::summary()
+    );
+}
+
+/// A single frame during a real history reply to the same listener, and
+/// a grant behind a writer on a separate connection. Run only this
+/// fixture when collecting its process-wide counters.
+#[cfg(feature = "voice-timing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a controlled release measurement"]
+async fn voice_during_history_and_writer_wait() {
+    use hermod_server::voice_timing::{next_history, next_writer, summary};
+    use sqlx::Connection;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("timing.db");
+    let db = Db::open_with_backup(&path, 4, false).await.unwrap();
+    let mut other = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&path),
+    )
+    .await
+    .unwrap();
+    let all = servers_with_host(&[ORG], |_, _| {}, Some(db.clone())).await;
+    let (mut kim, _) = Person::member(&all[0], "Kim").await;
+    let key = shared(&all[0], "Den", &kim).await;
+    kim.open_bare(&key, None).await;
+    let mut group = kim.start(&key).await;
+    let (mut sam, _) = Person::member(&all[0], "Sam").await;
+    sam.open_bare(&key, None).await;
+    group.admit(&mut sam, &key).await;
+
+    let room = key.id();
+    let epoch = db.room_epoch(&room).await.unwrap().unwrap();
+    const ITEMS: usize = 12;
+    for _ in 0..ITEMS {
+        db.store_text(
+            &room,
+            None,
+            hermod_server::history::now(),
+            epoch,
+            &[7; 8192],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    summary();
+    let quiet = std::time::Instant::now();
+    let stream = kim.talk(&key, b"note", b"token").await;
+    println!("quiet floor {:?}", quiet.elapsed());
+    for seq in 0..2 {
+        if seq == 1 {
+            let started = next_history();
+            sam.ask(RoomRequest::History {
+                room: room.clone(),
+                after: 0,
+                limit: ITEMS as u32,
+            })
+            .await;
+            tokio::time::timeout(WAIT, started)
+                .await
+                .expect("history read started");
+        }
+        let sent = std::time::Instant::now();
+        kim.frames(seq..seq + 1, 1).await;
+        sam.hears_frames(stream, seq..seq + 1, 1).await;
+        let kind = if seq == 0 {
+            "quiet"
+        } else {
+            "during 96 KiB history request"
+        };
+        println!("frame {kind} {:?}", sent.elapsed());
+        println!("{}", summary());
+    }
+    let received = sam
+        .find(|event| match event {
+            RoomEvent::History { messages, .. } => Some(messages.len()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(received, ITEMS);
+    kim.ask(RoomRequest::TalkEnd).await;
+    sam.find(|e| matches!(e, RoomEvent::TalkEnded { .. }).then_some(()))
+        .await;
+
+    // A different talker avoids the previous speaker's request limit.
+    let writer = other.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let pending = next_writer();
+    let started = std::time::Instant::now();
+    let release = async {
+        tokio::time::timeout(WAIT, pending)
+            .await
+            .expect("permit reached SQLite");
+        // Deliberately inject a known delay, never assert on elapsed time.
+        let delay = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        writer.rollback().await.unwrap();
+        delay.elapsed()
+    };
+    let (_, held) = tokio::join!(sam.talk(&key, b"note", b"token"), release);
+    println!("contended floor {:?}, injected {held:?}", started.elapsed());
+    let stages = summary();
+    for stage in [
+        "Pool",
+        "BeginImmediate",
+        "WriterWait",
+        "WriterHeld",
+        "LoadGroup",
+        "Grant",
+    ] {
+        assert!(
+            stages.lines().any(|line| line.starts_with(stage)),
+            "missing {stage} in {stages}"
+        );
+    }
+    println!("{stages}");
+    sam.ask(RoomRequest::TalkEnd).await;
 }
 
 /// The time to sign with: the clock's, but never the same twice in one

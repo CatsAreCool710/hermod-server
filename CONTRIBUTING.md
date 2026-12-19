@@ -88,6 +88,36 @@ three places:
 
 `git push --no-verify` skips the hook, for emergencies only: CI still runs.
 
+## Measuring voice delay
+
+Run the existing three-server loopback measurement alone in release
+mode. For a breakdown, enable the optional timing feature.
+
+```sh
+cargo test --locked --release -p hermod-server --features voice-timing --test federation voice_ -- --ignored --nocapture --test-threads=1
+```
+
+The ordinary measurement times grants and receipt of a frame at each
+socket. The breakdown uses process-wide histograms, including all three
+servers in the federation fixture. It collects no names, identifiers,
+packets or timestamps. Run one fixture at a time. The test clients use
+WebSocket, and the voice links between servers use QUIC. The client
+transport counters describe the connection to a device.
+
+- Grant starts when the host handles the request and ends after the
+  successful floor decision is queued. Activity runs afterwards.
+- WriterWait includes Pool and BeginImmediate. WriterHeld covers
+  successful permit checks including LoadGroup through commit.
+- Forward includes input queueing and lock wait. OutputQueue ends at
+  the writer. The transport measurement ends at handoff to the socket
+  library, before receipt by the listener.
+
+A second fixture uses a file database and a single history request. It
+also holds a writer for about 10 ms after a permit reaches SQLite. Each
+observation illustrates one interleaving. The tests assert delivery,
+never how fast the machine must be. Timing builds add measurement cost.
+Compare like builds and keep the ordinary measurement as a control.
+
 ## Versions
 
 Versions follow [Semantic Versioning](https://semver.org). The repository

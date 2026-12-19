@@ -822,6 +822,26 @@ impl Db {
         Ok(tx)
     }
 
+    /// Split SQLx's pool.begin_with at the connection acquisition so a
+    /// busy pool isn't mistaken for a contended SQLite writer.
+    #[cfg(feature = "voice-timing")]
+    async fn begin_permit_write(&self) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+        use crate::voice_timing::{Stage, Start};
+        let wait = Start::now();
+        let conn = self.pool.acquire().await?;
+        crate::voice_timing::WRITER.notify_waiters();
+        let begin = Start::now();
+        let tx = sqlx::Transaction::begin(conn, Some("BEGIN IMMEDIATE".into())).await?;
+        let acquired = Start::now();
+        wait.until(begin, Stage::Pool);
+        begin.until(acquired, Stage::BeginImmediate);
+        wait.until(acquired, Stage::WriterWait);
+        #[cfg(test)]
+        self.writers
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(tx)
+    }
+
     /// Creates an ordinary, active account with a password, for the
     /// command line and tests (see [`Db::create_account`]).
     pub async fn create_user(&self, username: &str, password: &str) -> Result<Account, AuthError> {

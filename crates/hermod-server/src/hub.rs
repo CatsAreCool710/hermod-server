@@ -3,6 +3,7 @@
 //! same connections are kept in [`crate::rooms`]. Every method runs under
 //! one lock and never awaits.
 
+use crate::voice_timing::{Stage, Start};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -155,13 +156,13 @@ impl Queued {
 /// can come back and fetch what it missed.
 #[derive(Clone)]
 pub struct OutTx {
-    tx: mpsc::UnboundedSender<Outbound>,
+    tx: mpsc::UnboundedSender<(Outbound, Start)>,
     queued: Arc<Queued>,
 }
 
 /// The writer's end of a connection's outgoing queue.
 pub struct OutRx {
-    rx: mpsc::UnboundedReceiver<Outbound>,
+    rx: mpsc::UnboundedReceiver<(Outbound, Start)>,
     queued: Arc<Queued>,
 }
 
@@ -205,12 +206,15 @@ impl OutTx {
             return Err(());
         }
         if state.bytes + cost > q.budget {
+            if matches!(msg, Outbound::Binary(_)) {
+                Stage::OverBudget.count();
+            }
             q.release(&mut state);
             return Err(());
         }
         state.bytes += cost;
         q.global.total.fetch_add(cost, Ordering::SeqCst);
-        self.tx.send(msg).map_err(|_| {
+        self.tx.send((msg, Start::now())).map_err(|_| {
             state.bytes -= cost;
             q.global.total.fetch_sub(cost, Ordering::SeqCst);
         })
@@ -221,7 +225,7 @@ impl OutRx {
     /// The next message queued, if there is one, without waiting.
     #[cfg(test)]
     pub(crate) fn try_next(&mut self) -> Option<Outbound> {
-        self.rx.try_recv().ok()
+        self.rx.try_recv().ok().map(|(msg, _)| msg)
     }
 
     /// The next message to write, or None once the connection should
@@ -230,7 +234,7 @@ impl OutRx {
         if self.over_budget() {
             return None;
         }
-        let msg = tokio::select! {
+        let (msg, queued) = tokio::select! {
             biased;
             _ = self.queued.closed.cancelled() => return None,
             msg = self.rx.recv() => msg?,
@@ -243,6 +247,10 @@ impl OutRx {
         }
         state.bytes -= msg.cost();
         q.global.total.fetch_sub(msg.cost(), Ordering::SeqCst);
+        drop(state);
+        if matches!(msg, Outbound::Binary(_)) {
+            queued.record(Stage::OutputQueue);
+        }
         Some(msg)
     }
 
