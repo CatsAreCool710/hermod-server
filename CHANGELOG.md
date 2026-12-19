@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Record activity once per key refresh interval and queue the next refresh atomically so a message during delivery still counts.
+
 - Keep pending contact checks quiet and identify a refusal to talk by its room and request, including across servers.
 - End the wait for a turn promptly when the federation link refuses it before it reaches the room.
 

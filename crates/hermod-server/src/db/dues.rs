@@ -3,7 +3,8 @@
 
 use hermod_proto::due::Due;
 
-use super::Db;
+use super::{Db, Permit};
+use sqlx::SqliteConnection;
 
 impl Db {
     /// Keeps `due` for `room`, made at `now`, and gives its number in the
@@ -97,26 +98,62 @@ impl Db {
             .await?)
     }
 
-    /// Something was said in `room` at `now`: fresh keys are due there
-    /// when the time comes. A room heard of for the first time counts as
-    /// given fresh keys at `now`.
-    pub async fn note_said(&self, room: &str, now: i64) -> anyhow::Result<()> {
+    /// Read after acceptance. A set bit in this snapshot orders the
+    /// activity before any subsequent reset. Never upgrade a WAL reader
+    /// to a writer. Start a short write and recheck both facts instead.
+    pub(crate) async fn note_said(&self, permit: &Permit, now: i64) -> anyhow::Result<()> {
+        if permit.activity(&mut *self.pool.acquire().await?).await? != Some(false) {
+            return Ok(());
+        }
+        let mut tx = self.begin_write().await?;
+        Self::mark_activity(&mut tx, permit, now).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Also used by the transaction numbering a stored message. False
+    /// means the accepted lifetime is gone, so do not store it either.
+    pub(super) async fn mark_activity(
+        conn: &mut SqliteConnection,
+        permit: &Permit,
+        now: i64,
+    ) -> anyhow::Result<bool> {
+        match permit.activity(conn).await? {
+            None => return Ok(false),
+            Some(true) => (),
+            Some(false) => Self::set_said(conn, &permit.admission().group.room, now).await?,
+        }
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn seed_activity(&self, room: &str, now: i64) -> anyhow::Result<()> {
+        Self::set_said(&mut *self.pool.acquire().await?, room, now).await
+    }
+
+    /// The first use starts the clock. Later uses preserve refreshed_at.
+    async fn set_said(conn: &mut SqliteConnection, room: &str, now: i64) -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO room_refreshes (room, said, refreshed_at) VALUES (?, 1, ?)
-             ON CONFLICT (room) DO UPDATE SET said = 1",
+             ON CONFLICT (room) DO UPDATE SET said = 1 WHERE said = 0",
         )
         .bind(room)
         .bind(now)
-        .execute(&self.pool)
+        .execute(conn)
         .await?;
         Ok(())
     }
 
     /// The rooms where something was said since their members were last
     /// asked for fresh keys, at least `every` seconds before `now`.
-    pub(crate) async fn refreshes_due(&self, now: i64, every: i64) -> anyhow::Result<Vec<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT room FROM room_refreshes WHERE said = 1 AND refreshed_at + ? <= ?",
+    pub(crate) async fn refreshes_due(
+        &self,
+        now: i64,
+        every: i64,
+    ) -> anyhow::Result<Vec<(String, Option<i64>)>> {
+        Ok(sqlx::query_as(
+            "SELECT r.room,g.generation FROM room_refreshes r LEFT JOIN room_generations g USING(room)
+             WHERE said = 1 AND refreshed_at + ? <= ?",
         )
         .bind(every)
         .bind(now)
@@ -124,14 +161,42 @@ impl Db {
         .await?)
     }
 
-    /// The members of `room` were asked for fresh keys at `now`.
-    pub(crate) async fn refreshed(&self, room: &str, now: i64) -> anyhow::Result<()> {
-        sqlx::query("UPDATE room_refreshes SET said = 0, refreshed_at = ? WHERE room = ?")
-            .bind(now)
-            .bind(room)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    /// Recheck the sweep result under the writer. Either the next interval
+    /// and its durable request commit together, or both remain retryable.
+    /// Return true only for a newly queued request.
+    pub(crate) async fn request_refresh(
+        &self,
+        room: &str,
+        generation: Option<i64>,
+        now: i64,
+        every: i64,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.begin_write().await?;
+        let reset = sqlx::query(
+            "UPDATE room_refreshes SET said=0, refreshed_at=?1
+             WHERE room=?2 AND said=1 AND refreshed_at+?3<=?1
+               AND (SELECT generation FROM room_generations WHERE room=?2) IS ?4",
+        )
+        .bind(now)
+        .bind(room)
+        .bind(every)
+        .bind(generation)
+        .execute(&mut *tx)
+        .await?;
+        if reset.rows_affected() == 0 {
+            return Ok(false);
+        }
+        let pending: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM room_dues WHERE room=? AND due=?)")
+                .bind(room)
+                .bind(serde_json::to_string(&Due::Refresh)?)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !pending {
+            Self::insert_due(&mut tx, room, &Due::Refresh, now).await?;
+        }
+        tx.commit().await?;
+        Ok(!pending)
     }
 
     /// Forgets dues made before `before` that nobody carried out: the
@@ -189,12 +254,18 @@ mod tests {
     #[tokio::test]
     async fn fresh_keys_are_due_where_something_was_said() {
         let db = Db::open_in_memory().await.unwrap();
-        db.note_said("r", 100).await.unwrap();
+        db.seed_activity("r", 100).await.unwrap();
         assert!(db.refreshes_due(150, 60).await.unwrap().is_empty());
-        assert_eq!(db.refreshes_due(160, 60).await.unwrap(), ["r"]);
-        db.refreshed("r", 160).await.unwrap();
+        assert_eq!(
+            db.refreshes_due(160, 60).await.unwrap(),
+            [("r".into(), None)]
+        );
+        assert!(db.request_refresh("r", None, 160, 60).await.unwrap());
         assert!(db.refreshes_due(1_000, 60).await.unwrap().is_empty());
-        db.note_said("r", 1_000).await.unwrap();
-        assert_eq!(db.refreshes_due(1_000, 60).await.unwrap(), ["r"]);
+        db.seed_activity("r", 1_000).await.unwrap();
+        assert_eq!(
+            db.refreshes_due(1_000, 60).await.unwrap(),
+            [("r".into(), None)]
+        );
     }
 }

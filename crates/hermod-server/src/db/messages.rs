@@ -7,7 +7,7 @@ use hermod_proto::{HistoryItem, MAX_HISTORY_BYTES, Retention, StoredMessage, Tur
 use sqlx::Row;
 use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 
-use super::Db;
+use super::{Db, Permit};
 
 /// Of each history total (`[history] voice_total_mb` and
 /// `text_total_mb`), the rooms that any one other server hosts take at
@@ -87,6 +87,7 @@ pub struct NewTurn<'a> {
 /// One item to store.
 struct NewItem<'a> {
     room: &'a str,
+    sender: Option<&'a Permit>,
     kind: Kind,
     owner: Option<&'a [u8]>,
     at: i64,
@@ -94,6 +95,22 @@ struct NewItem<'a> {
     frames: Option<&'a [u8]>,
     epoch: u64,
     millis: u32,
+}
+
+impl<'a> NewItem<'a> {
+    fn text(room: &'a str, owner: Option<&'a [u8]>, at: i64, epoch: u64, data: &'a [u8]) -> Self {
+        Self {
+            room,
+            sender: None,
+            kind: Kind::Text,
+            owner,
+            at,
+            data,
+            frames: None,
+            epoch,
+            millis: 0,
+        }
+    }
 }
 
 fn codec() -> LengthDelimitedCodec {
@@ -166,6 +183,7 @@ impl Db {
         let NewItem {
             room,
             kind,
+            sender,
             owner,
             at,
             data,
@@ -175,6 +193,11 @@ impl Db {
         } = item;
         let mut tx = self.begin_write().await?;
         if super::groups::permits::blocked(&mut tx, room, epoch).await? {
+            return Ok(None);
+        }
+        if let Some(permit) = sender
+            && !Self::mark_activity(&mut tx, permit, at).await?
+        {
             return Ok(None);
         }
         let seq: Option<i64> = sqlx::query_scalar(
@@ -209,6 +232,23 @@ impl Db {
         Ok(Some(seq as u64))
     }
 
+    /// A host numbers the accepted message and records its activity
+    /// together. A follower storing a delivery never requests a refresh.
+    pub(crate) async fn store_message(
+        &self,
+        permit: &Permit,
+        owner: Option<&[u8]>,
+        at: i64,
+        epoch: u64,
+        data: &[u8],
+    ) -> anyhow::Result<Option<u64>> {
+        self.store(NewItem {
+            sender: Some(permit),
+            ..NewItem::text(&permit.admission().group.room, owner, at, epoch, data)
+        })
+        .await
+    }
+
     /// Keeps a sealed text message. Returns its sequence number, or None
     /// if a channel moved away from the room.
     pub async fn store_text(
@@ -219,17 +259,8 @@ impl Db {
         epoch: u64,
         data: &[u8],
     ) -> anyhow::Result<Option<u64>> {
-        self.store(NewItem {
-            room,
-            kind: Kind::Text,
-            owner,
-            at,
-            data,
-            frames: None,
-            epoch,
-            millis: 0,
-        })
-        .await
+        self.store(NewItem::text(room, owner, at, epoch, data))
+            .await
     }
 
     /// Keeps a voice turn. None if a channel moved away from the room.
@@ -239,6 +270,7 @@ impl Db {
         let Some(seq) = self
             .store(NewItem {
                 room: turn.room,
+                sender: None,
                 kind: Kind::Voice,
                 owner: turn.owner,
                 at: turn.at,

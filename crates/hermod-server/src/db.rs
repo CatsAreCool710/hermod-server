@@ -573,12 +573,16 @@ pub struct Db {
     pool: SqlitePool,
     pub(crate) commits: crate::throttle::CommitLimit,
     permits: groups::permits::Permits,
+    #[cfg(test)]
+    writers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Db {
     fn from_pool(pool: SqlitePool) -> Self {
         Self {
             pool,
             permits: Default::default(),
+            #[cfg(test)]
+            writers: Default::default(),
             commits: Default::default(),
         }
     }
@@ -808,7 +812,11 @@ impl Db {
     /// Transactions whose first statement writes take the lock there and
     /// have no such trouble, so they begin plainly.
     async fn begin_write(&self) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
-        Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+        let tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        #[cfg(test)]
+        self.writers
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(tx)
     }
 
     /// Creates an ordinary, active account with a password, for the
@@ -4914,10 +4922,10 @@ mod tests {
         let room = key.id();
         let source = moving(&db, &key).await;
         let said = crate::history::now();
-        db.note_said(&room, said).await.unwrap();
+        db.seed_activity(&room, said).await.unwrap();
         assert_eq!(
             db.refreshes_due(said, 0).await.unwrap(),
-            std::slice::from_ref(&room)
+            [(room.clone(), Some(1))]
         );
         // The move takes its own time: a second may tick over while it
         // runs, so it is somewhere between these two.
@@ -4929,11 +4937,11 @@ mod tests {
         assert!(db.refreshes_due(after + 1, 0).await.unwrap().is_empty());
         // Something said in the new room is due fresh keys a full
         // period after the move, not before.
-        db.note_said(&destination, after + 10).await.unwrap();
+        db.seed_activity(&destination, after + 10).await.unwrap();
         assert!(db.refreshes_due(before + 99, 100).await.unwrap().is_empty());
         assert_eq!(
             db.refreshes_due(after + 100, 100).await.unwrap(),
-            [destination]
+            [(destination, None)]
         );
     }
 

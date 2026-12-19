@@ -352,7 +352,10 @@ itself.
   conversation where anything was said since the last, from 4 to 168 (a
   week). Fresh keys bound how far back keys copied from a device reach.
   Each device also renews its own keys about once a week. Owners can
-  change this from the apps.
+  change this from the apps. The first turn or text since a refresh
+  request marks the conversation active. Later turns reuse that mark.
+  Queuing the next request starts a new interval, so activity while the
+  request is being delivered counts toward the following refresh.
 - `idle_days` (`90` to start with): days a device may stay away before
   the members' devices take it out of the conversations it is in, from 30
   to 365. Owners can change this from the apps. The server signs an

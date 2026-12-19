@@ -1,4 +1,5 @@
 use super::*;
+mod activity;
 mod guests;
 mod history_tests;
 mod identity;
@@ -700,6 +701,12 @@ async fn a_revoked_turn_drops_audio_while_the_listener_rule_is_published() -> an
 async fn joined_public(
     name: &str,
 ) -> anyhow::Result<(AppState, RoomKey, Member, Member, Admission)> {
+    join_second(public_room(name, false).await?).await
+}
+
+async fn join_second(
+    started: Started,
+) -> anyhow::Result<(AppState, RoomKey, Member, Member, Admission)> {
     let Started {
         server,
         room,
@@ -710,7 +717,7 @@ async fn joined_public(
         at,
         key,
         ..
-    } = public_room(name, false).await?;
+    } = started;
     let db = server.db.clone();
     let before = live::Live::load(&mut *db.pool.acquire().await?, &room.id())
         .await?

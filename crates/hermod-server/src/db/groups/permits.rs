@@ -12,20 +12,73 @@ type ActiveRooms = HashMap<String, Weak<RwLock<bool>>>;
 #[derive(Clone, Default)]
 pub(crate) struct Permits(Arc<Mutex<ActiveRooms>>);
 
+// Keep the lifetime checked by the writer with the admission. A room
+// name can be reused while an accepted turn is waiting to mark activity.
+enum Lifetime {
+    Channel(Channel),
+    Contact {
+        inviter: Vec<u8>,
+        recipient: Vec<u8>,
+    },
+}
+
+struct Grant {
+    member: Admission,
+    lifetime: Lifetime,
+}
+
 #[derive(Clone)]
 pub(crate) struct Permit {
     live: Arc<RwLock<bool>>,
-    member: Arc<Admission>,
+    grant: Arc<Grant>,
     expires: i64,
 }
 
 impl Permit {
     pub(crate) fn admission(&self) -> &Admission {
-        &self.member
+        &self.grant.member
+    }
+
+    /// None if the room has moved, ended or been replaced. The refresh
+    /// row alone cannot tell one creation of a named channel from another.
+    pub(in crate::db) async fn activity(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> anyhow::Result<Option<bool>> {
+        let group = &self.admission().group;
+        let Some(row) = sqlx::query(
+            "SELECT coalesce(r.said,0) AS said, h.host,h.creation,h.origin,t.inviter,t.recipient
+             FROM room_generations g JOIN public_heads p USING(room,generation)
+             LEFT JOIN room_refreshes r ON r.room=g.room
+             LEFT JOIN channels c ON c.room_id=g.room
+             LEFT JOIN authority_heads h ON h.channel=c.id
+             LEFT JOIN contact_rooms t ON t.room=g.room
+             WHERE g.room=? AND g.generation=? AND g.phase='active' AND p.mls_group=?",
+        )
+        .bind(&group.room)
+        .bind(i64::try_from(group.generation)?)
+        .bind(&group.group)
+        .fetch_optional(conn)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let current = match &self.grant.lifetime {
+            Lifetime::Channel(channel) => {
+                row.try_get::<Option<&str>, _>("host")? == Some(&channel.host)
+                    && row.try_get::<Option<&[u8]>, _>("creation")? == Some(&channel.creation.0)
+                    && row.try_get::<Option<&[u8]>, _>("origin")? == Some(&channel.origin_hash)
+            }
+            Lifetime::Contact { inviter, recipient } => {
+                row.try_get::<Option<&[u8]>, _>("inviter")? == Some(inviter)
+                    && row.try_get::<Option<&[u8]>, _>("recipient")? == Some(recipient)
+            }
+        };
+        Ok(current.then_some(row.try_get("said")?))
     }
     pub(crate) fn continues(&self, old: &Self) -> bool {
         Arc::ptr_eq(&self.live, &old.live)
-            && self.member == old.member
+            && self.admission() == old.admission()
             && old.send(|| ()).is_some()
             && self.send(|| ()).is_some()
     }
@@ -49,12 +102,14 @@ impl Permit {
     }
 }
 impl Permits {
-    fn issue(&self, room: &str, member: Arc<Admission>, expires: i64) -> Permit {
+    fn issue(&self, grant: Grant, expires: i64) -> Permit {
+        let grant = Arc::new(grant);
+        let room = grant.member.group.room.as_str();
         let mut rooms = self.0.lock();
         if let Some(active) = rooms.get(room).and_then(Weak::upgrade) {
             return Permit {
                 live: active,
-                member,
+                grant,
                 expires,
             };
         }
@@ -63,7 +118,7 @@ impl Permits {
         rooms.insert(room.into(), Arc::downgrade(&active));
         Permit {
             live: active,
-            member,
+            grant,
             expires,
         }
     }
@@ -103,17 +158,37 @@ impl Db {
         let Some(place) = live.member(s) else {
             return Ok(None);
         };
-        if epoch.is_some_and(|e| e != live.at.epoch)
-            || contacts::pending(&mut tx, room).await?
+        if epoch.is_some_and(|e| e != live.at.epoch) {
+            return Ok(None);
+        }
+        // Use the pending-contact lookup to capture the two account
+        // incarnations in the same snapshot as the access check.
+        let contact = sqlx::query(
+            "SELECT inviter,recipient,confirmation IS NULL AS pending FROM contact_rooms WHERE room=?",
+        )
+        .bind(room)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if contact
+            .as_ref()
+            .is_some_and(|row| row.get::<bool, _>("pending"))
             || live.held(&mut tx).await?
             || !super::super::rotation::current(&mut tx, &live.key).await?
             || !access(&mut tx, s, &live.head.channel, &check).await?
         {
             return Ok(None);
         }
-        let permit =
-            self.permits
-                .issue(room, Arc::new(place.clone()), s.binding().challenge.expires);
+        let member = place.clone();
+        let lifetime = match contact {
+            Some(row) => Lifetime::Contact {
+                inviter: row.try_get("inviter")?,
+                recipient: row.try_get("recipient")?,
+            },
+            None => Lifetime::Channel(live.head.channel),
+        };
+        let permit = self
+            .permits
+            .issue(Grant { member, lifetime }, s.binding().challenge.expires);
         tx.commit().await?;
         Ok(Some(permit))
     }

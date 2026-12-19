@@ -118,23 +118,30 @@ pub(crate) async fn sweeper(state: AppState) {
 pub(crate) async fn ask_refreshes(state: &AppState, now: i64) -> anyhow::Result<()> {
     let settings = state.settings();
     let every = i64::from(settings.refresh_hours) * 3600;
-    for room in state.db.refreshes_due(now, every).await? {
+    for (room, generation) in state.db.refreshes_due(now, every).await? {
         if !state.rooms.lock().has_anyone(&room) {
             continue;
         }
-        let waiting = state.db.dues(&room).await?;
-        if !waiting.iter().any(|(_, due)| *due == Due::Refresh) {
-            raise(state, &room, Due::Refresh).await?;
-        }
-        if state.db.observes(&room).await? {
-            let _writing = state.room_locks.lock(&room).await;
+        let _writing = state.room_locks.lock(&room).await;
+        let observed = state.db.observes(&room).await?;
+        if observed {
             state
                 .observe_idle(&room, now, crate::clock::may_delete_by_time())
                 .await?;
             state.rooms.lock().stop_paused();
+        }
+        // Commit before publication. Activity during either delivery
+        // belongs to the next interval and must survive a failed send.
+        if state
+            .db
+            .request_refresh(&room, generation, now, every)
+            .await?
+        {
+            assign(state, &room, Instant::now()).await?;
+        }
+        if observed {
             crate::rooms::nomination::publish(state, &room, now, false).await?;
         }
-        state.db.refreshed(&room, now).await?;
     }
     Ok(())
 }
@@ -210,7 +217,7 @@ mod tests {
         let (_kim, mut kim_rx) = connect(&state, "kim@example.org", "used");
         let now = history::now();
         for room in ["used", "empty"] {
-            state.db.note_said(room, now).await.unwrap();
+            state.db.seed_activity(room, now).await.unwrap();
         }
         let every = 4 * 3600;
         ask_refreshes(&state, now + every - 1).await.unwrap();
@@ -219,13 +226,17 @@ mod tests {
         assert_eq!(asked(&mut kim_rx), [Due::Refresh]);
         assert_eq!(
             state.db.refreshes_due(now + every, every).await.unwrap(),
-            ["empty"]
+            [("empty".into(), None)]
         );
         // Nothing said since: not asked again.
         ask_refreshes(&state, now + 3 * every).await.unwrap();
         assert!(asked(&mut kim_rx).is_empty());
         // Said again, with the first still waiting: no second one.
-        state.db.note_said("used", now + 3 * every).await.unwrap();
+        state
+            .db
+            .seed_activity("used", now + 3 * every)
+            .await
+            .unwrap();
         ask_refreshes(&state, now + 3 * every).await.unwrap();
         assert!(asked(&mut kim_rx).is_empty());
         assert_eq!(state.db.dues("used").await.unwrap(), [(1, Due::Refresh)]);
@@ -258,7 +269,7 @@ mod tests {
         );
         let (_kim, mut kim_rx) = connect(&state, "kim@example.org", "used");
         let now = history::now();
-        state.db.note_said("used", now).await.unwrap();
+        state.db.seed_activity("used", now).await.unwrap();
         ask_refreshes(&state, now + 4 * 3600).await.unwrap();
         assert!(asked(&mut kim_rx).is_empty());
         ask_refreshes(&state, now + 6 * 3600).await.unwrap();

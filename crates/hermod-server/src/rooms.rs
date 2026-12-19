@@ -4088,7 +4088,7 @@ async fn handle_inner(
                 accepted
             };
             if let Some(listening) = listening {
-                db.note_said(&room, history::now()).await?;
+                db.note_said(&permit, history::now()).await?;
                 // The servers that follow the room wake their own
                 // people's devices.
                 if let Some(federation) = &state.federation
@@ -4704,7 +4704,7 @@ async fn handle_inner(
                 // may have moved away since it was checked: then it is not
                 // kept there, nor sent on.
                 let Some(seq) = db
-                    .store_text(&room, owner.as_deref(), at, item.epoch, &item.data)
+                    .store_message(&permit, owner.as_deref(), at, item.epoch, &item.data)
                     .await?
                 else {
                     return Ok(refuse(room, "The channel moved. Open it again."));
@@ -4712,9 +4712,9 @@ async fn handle_inner(
                 db.prune_room(&room, retention, at).await?;
                 seq
             } else {
+                db.note_said(&permit, at).await?;
                 0
             };
-            db.note_said(&room, at).await?;
             let kept = (seq != 0).then(|| hermod_proto::keys::item_hash(&item.data));
             let rooms = state.rooms.lock();
             if permit
