@@ -249,8 +249,14 @@ fn wrap(event: &RoomEvent) -> String {
 }
 
 impl Rooms {
+    #[cfg(test)]
+    pub(crate) fn take_recording(&mut self, room: &str) -> Option<(Recording, crate::db::Permit)> {
+        let live = self.rooms.get_mut(room)?;
+        Some((live.recording.take()?, live.permit.clone()?))
+    }
+
     /// Sends finished recordings of turns to `recorder`, to be stored.
-    pub fn set_recorder(&mut self, recorder: crate::history::RecorderTx) {
+    pub(crate) fn set_recorder(&mut self, recorder: crate::history::RecorderTx) {
         self.recorder = Some(recorder);
     }
 
@@ -1442,8 +1448,8 @@ impl Rooms {
 
     /// `takeover`: one of the channel's staff asks, at this level, and
     /// takes the floor from whoever has it, unless they are above them.
-    /// `epoch`: the room's group epoch now, stored with the recording of
-    /// the turn, if voice is kept. `quality`: the voice quality the talk
+    /// A recording takes its epoch from the same permit that authorizes
+    /// the grant. `quality`: the voice quality the talk
     /// says it is sent at. `limits`: the highest voice quality and the
     /// shortest voice packets the server allows now. A talk above the
     /// highest quality that the server or the channel's rules allow is
@@ -1457,7 +1463,6 @@ impl Rooms {
         permit: &crate::db::Permit,
         note: Vec<u8>,
         takeover: Option<Level>,
-        epoch: Option<u64>,
         owner: Option<Vec<u8>>,
         quality: VoiceQuality,
         (highest, packet_ms): (VoiceQuality, PacketLength),
@@ -1561,12 +1566,10 @@ impl Rooms {
         let stream = self.next_stream;
         live.talker = Some((conn, stream, note.clone()));
         live.permit = Some(permit.clone());
-        live.recording = match epoch {
-            Some(epoch) if live.retention.keeps_voice() => {
-                Some(Recording::new(room, user_id, owner, note.clone(), epoch))
-            }
-            _ => None,
-        };
+        live.recording = live
+            .retention
+            .keeps_voice()
+            .then(|| Recording::new(room, user_id, owner, note.clone(), permit.epoch()));
         let listening: HashSet<String> = live.watching.values().cloned().collect();
         let limit = self.talk_limit(conn, quality, packet_ms);
         let c = self.conns.get_mut(&conn)?;
@@ -1610,10 +1613,10 @@ impl Rooms {
             // A release may arrive between expiry and the next timer tick.
             let permit = live.permit.take();
             if let Some(recording) = live.recording.take().filter(Recording::worth_keeping)
-                && permit.is_some_and(|p| p.recordable(history::now()))
+                && let Some(permit) = permit.filter(|p| p.recordable(history::now()))
                 && let Some(recorder) = &self.recorder
             {
-                crate::history::queue_recording(recorder, recording);
+                crate::history::queue_recording(recorder, recording, permit);
             }
         }
         let event = RoomEvent::TalkEnded {
@@ -4052,24 +4055,12 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            // The group's epoch now goes with a recording of the turn,
-            // for devices to find its keys when they play it later.
-            let keeps_voice = state
-                .rooms
-                .lock()
-                .retention(&room)
-                .is_some_and(Retention::keeps_voice);
-            let epoch = if keeps_voice {
-                db.room_epoch(&room).await?
-            } else {
-                None
-            };
             let limits = {
                 let settings = state.settings.read();
                 (settings.voice_quality, settings.voice_packet_ms)
             };
             let Some(permit) = db
-                .send_permit(&room, user_id, session(&room).as_deref(), epoch)
+                .send_permit(&room, user_id, session(&room).as_deref(), None)
                 .await?
             else {
                 return Ok(paused(&room, "talk_start"));
@@ -4078,9 +4069,7 @@ async fn handle_inner(
                 let mut rooms = state.rooms.lock();
                 rooms.stop_paused();
                 let Some(accepted) = permit.send(|| {
-                    rooms.talk_start(
-                        conn, &room, &permit, note, takeover, epoch, owner, quality, limits,
-                    )
+                    rooms.talk_start(conn, &room, &permit, note, takeover, owner, quality, limits)
                 }) else {
                     drop(rooms);
                     return Ok(paused(&room, "talk_start"));

@@ -1,5 +1,6 @@
 use super::*;
 mod activity;
+mod floor;
 mod guests;
 mod history_tests;
 mod identity;
@@ -661,7 +662,6 @@ async fn a_revoked_turn_drops_audio_while_the_listener_rule_is_published() -> an
                     &name,
                     &permit,
                     vec![],
-                    None,
                     None,
                     None,
                     VoiceQuality::Standard,

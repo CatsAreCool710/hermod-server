@@ -409,7 +409,6 @@ async fn exercise(scenario: Scenario) -> anyhow::Result<Option<Departed>> {
                     &send,
                     vec![],
                     None,
-                    Some(at.epoch),
                     None,
                     VoiceQuality::Standard,
                     (VoiceQuality::High, PacketLength::default())

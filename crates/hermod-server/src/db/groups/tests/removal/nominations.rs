@@ -152,7 +152,6 @@ pub(super) async fn renewal(server: &AppState, room: &RoomKey, kim: &Member) -> 
                 vec![],
                 None,
                 None,
-                None,
                 VoiceQuality::Standard,
                 (VoiceQuality::High, PacketLength::default())
             )

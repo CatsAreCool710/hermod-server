@@ -288,6 +288,10 @@ one other server hosts takes at most a quarter of each total. Past that
 share, the oldest of that server's conversations go first, so one server
 cannot push out what is kept of your other conversations.
 
+A voice recording uses the group epoch checked when the speaker gets
+the floor. Before saving it, the server checks that the group, epoch
+and speaking device's admission still match.
+
 Zero keeps none: with `text_days` and `voice_hours` at 0, the server
 stores nothing and is live only. Owners can change the first four from
 the apps; the two totals are set only here.

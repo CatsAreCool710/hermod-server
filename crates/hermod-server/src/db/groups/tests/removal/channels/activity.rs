@@ -235,6 +235,24 @@ async fn activity_cannot_follow_a_move_or_name_reuse() -> anyhow::Result<()> {
         db.store_message(&old, None, 100, at.epoch, b"late").await?,
         None
     );
+    // A queued recording may have the same epoch as the new group.
+    assert_eq!(db.room_epoch(&r).await?, Some(old.epoch()));
+    assert!(
+        db.store_turn_from(
+            crate::db::NewTurn {
+                room: &r,
+                owner: None,
+                at: 100,
+                note: b"late",
+                frames: &[vec![7; 24]],
+                epoch: old.epoch(),
+                millis: 1000,
+            },
+            Some(&old)
+        )
+        .await?
+        .is_none()
+    );
     assert_eq!(db.last_seq(&r).await?, 0);
     assert!(db.refreshes_due(i64::MAX, 0).await?.is_empty());
     db.note_said(&fresh, 100).await?;

@@ -14,6 +14,7 @@ pub(crate) struct Permits(Arc<Mutex<ActiveRooms>>);
 
 // Keep the lifetime checked by the writer with the admission. A room
 // name can be reused while an accepted turn is waiting to mark activity.
+#[derive(PartialEq, Eq)]
 enum Lifetime {
     Channel(Channel),
     Contact {
@@ -22,7 +23,9 @@ enum Lifetime {
     },
 }
 
+#[derive(PartialEq, Eq)]
 struct Grant {
+    epoch: u64,
     member: Admission,
     lifetime: Lifetime,
 }
@@ -37,6 +40,10 @@ pub(crate) struct Permit {
 impl Permit {
     pub(crate) fn admission(&self) -> &Admission {
         &self.grant.member
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.grant.epoch
     }
 
     /// None if the room has moved, ended or been replaced. The refresh
@@ -76,9 +83,42 @@ impl Permit {
         };
         Ok(current.then_some(row.try_get("said")?))
     }
+
+    /// The queued recording can outlive a group. Even a new turn at
+    /// the same epoch and leaf number must not inherit its recording.
+    pub(in crate::db) async fn matches_recording(
+        &self,
+        conn: &mut SqliteConnection,
+        room: &str,
+        epoch: u64,
+    ) -> anyhow::Result<bool> {
+        let member = self.admission();
+        if member.group.room != room || self.epoch() != epoch {
+            return Ok(false);
+        }
+        let admission = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT a.admission FROM rooms r JOIN public_heads p ON p.room=r.id
+             JOIN group_admissions a ON a.room=p.room
+             WHERE r.id=? AND r.epoch=? AND p.generation=? AND p.mls_group=? AND a.leaf=?",
+        )
+        .bind(room)
+        .bind(i64::try_from(epoch)?)
+        .bind(i64::try_from(member.group.generation)?)
+        .bind(&member.group.group)
+        .bind(member.leaf)
+        .fetch_optional(conn)
+        .await?;
+        Ok(admission
+            .as_deref()
+            .map(serde_json::from_slice::<Admission>)
+            .transpose()?
+            .as_ref()
+            == Some(member))
+    }
+
     pub(crate) fn continues(&self, old: &Self) -> bool {
         Arc::ptr_eq(&self.live, &old.live)
-            && self.admission() == old.admission()
+            && self.grant == old.grant
             && old.send(|| ()).is_some()
             && self.send(|| ()).is_some()
     }
@@ -186,9 +226,14 @@ impl Db {
             },
             None => Lifetime::Channel(live.head.channel),
         };
-        let permit = self
-            .permits
-            .issue(Grant { member, lifetime }, s.binding().challenge.expires);
+        let permit = self.permits.issue(
+            Grant {
+                epoch: live.at.epoch,
+                member,
+                lifetime,
+            },
+            s.binding().challenge.expires,
+        );
         tx.commit().await?;
         Ok(Some(permit))
     }

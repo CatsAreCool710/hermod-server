@@ -195,10 +195,16 @@ impl Db {
         if super::groups::permits::blocked(&mut tx, room, epoch).await? {
             return Ok(None);
         }
-        if let Some(permit) = sender
-            && !Self::mark_activity(&mut tx, permit, at).await?
-        {
-            return Ok(None);
+        if let Some(permit) = sender {
+            // Voice marked activity on the grant. A recording may be
+            // queued across a refresh and must never mark it again.
+            let current = match kind {
+                Kind::Text => Self::mark_activity(&mut tx, permit, at).await?,
+                Kind::Voice => permit.matches_recording(&mut tx, room, epoch).await?,
+            };
+            if !current {
+                return Ok(None);
+            }
         }
         let seq: Option<i64> = sqlx::query_scalar(
             "INSERT INTO room_seq (room, next) SELECT ?1, 1
@@ -265,12 +271,22 @@ impl Db {
 
     /// Keeps a voice turn. None if a channel moved away from the room.
     pub async fn store_turn(&self, turn: NewTurn<'_>) -> anyhow::Result<Option<TurnInfo>> {
+        self.store_turn_from(turn, None).await
+    }
+
+    /// The host checks the original grant. Followers store a delivery
+    /// from the hub without issuing a local floor permit.
+    pub(crate) async fn store_turn_from(
+        &self,
+        turn: NewTurn<'_>,
+        sender: Option<&Permit>,
+    ) -> anyhow::Result<Option<TurnInfo>> {
         let packed = pack(turn.frames)?;
         let size = (turn.note.len() + packed.len()) as u32;
         let Some(seq) = self
             .store(NewItem {
                 room: turn.room,
-                sender: None,
+                sender,
                 kind: Kind::Voice,
                 owner: turn.owner,
                 at: turn.at,

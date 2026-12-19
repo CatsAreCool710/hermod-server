@@ -377,7 +377,6 @@ async fn no_due_is_carried_during_a_talk() -> anyhow::Result<()> {
         Vec::new(),
         None,
         None,
-        None,
         VoiceQuality::Standard,
         limits,
     );
