@@ -45,12 +45,17 @@ else
 fi
 sudo systemctl daemon-reload
 
-cat <<END
+if [ -t 0 ] && [ -t 1 ]; then
+    echo
+    echo "Installed. Next comes setup, which asks a question at a time."
+    sudo hermod-server --config "$config" setup
+else
+    cat <<END
 
-Installed. Next:
-  sudo -u hermod hermod-server user add yourname --admin
-  sudo systemctl enable --now hermod
-Put nginx in front for TLS: packaging/nginx.conf.
-Open UDP port 7373 for QUIC, and for your Let's Encrypt certificate there
-see packaging/certbot-deploy-hook.sh.
+Installed. Next, run: sudo hermod-server setup
+It asks a question at a time, makes the Owner account, and lists what is
+left: starting the service, nginx in front for TLS (packaging/nginx.conf),
+and UDP port 7373 for QUIC (packaging/certbot-deploy-hook.sh for its
+certificate).
 END
+fi

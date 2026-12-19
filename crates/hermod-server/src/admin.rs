@@ -427,6 +427,17 @@ async fn run(
         }
         AdminRequest::SetSettings { change } => {
             let before = state.reload_settings().await.map_err(internal)?;
+            let mut change = change;
+            // Colors typed in any CSS form are kept as #rrggbb, once
+            // their contrast is checked.
+            for (color, theme) in [
+                (&mut change.accent, crate::brand::Theme::Light),
+                (&mut change.accent_dark, crate::brand::Theme::Dark),
+            ] {
+                if let Some(typed) = color {
+                    *typed = crate::brand::accent(typed, theme)?.unwrap_or_default();
+                }
+            }
             let after = before.changed(&change)?;
             crate::settings::save(db, &change, &after)
                 .await

@@ -17,6 +17,18 @@ How the encryption works is in
 None of this has had an independent audit. Take it as what the design
 intends, not as a guarantee.
 
+## What your server publishes about itself
+
+Its discovery document and its about page give what its Owners chose to
+say: its name, description, languages, location, a contact, and its
+terms and privacy policy. The two items that say something about the
+people on it are off until an Owner turns them on: the numbers (how many
+accounts, and how many connected in the last 30 days; never anything
+about one person) and the list of blocked servers with their reasons.
+A contact account is published only when an Owner names it, and the
+other staff stay hidden. `/about/privacy` tells visitors what the server
+can and cannot see, made from its settings.
+
 ## What your server can see
 
 - **Accounts and logins**: who has an account, when they log in, from

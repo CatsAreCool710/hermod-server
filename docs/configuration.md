@@ -20,7 +20,10 @@ file) are relative to the folder the config file is in.
 
 ## Making and checking it
 
-To write a commented file to start from:
+`hermod-server setup` asks for the settings most servers change and
+writes or changes the file for you, keeping its comments. See
+[Setup](install.md#setup). To write a commented file to edit by hand
+instead:
 
 ```sh
 hermod-server config init --domain example.org
@@ -67,6 +70,10 @@ caught here instead of when the server starts. The error names the key.
   **Federation signing key** shows the id and fingerprint of the key the
   server signs with, or "not made yet; the server makes it the first time
   it starts with federation on."
+- **Name**, **Description**, **Accent colors**, **Logo**, **Contact**
+  and **Published** (the blocked servers and the account numbers, yes or
+  no), from the database; or "none yet" before it exists. See
+  [how the server presents itself](#how-the-server-presents-itself).
 - **Talk time limit**, **Highest voice quality**, **Log level** and
   **Log files**.
 
@@ -79,7 +86,7 @@ run as root.
 ## What Owners change from the apps
 
 The server's Owners change some settings from the apps, in **Server
-settings**: the server's name, who can sign up, the talk time limit, the
+settings**: the server's name, description and accent colors, who can sign up, the talk time limit, the
 highest voice quality, the history kept per conversation, the invite
 rules, how long announcements
 are kept, the channel rules, and how often keys are refreshed and how
@@ -95,6 +102,52 @@ file, on the server.
 If a value kept in the database is out of range, the server logs "a
 server setting in the database is out of bounds" and uses the file's
 values instead, apart from the name and who can sign up.
+
+## How the server presents itself
+
+How the server presents itself is kept in the database, not this file:
+on its web pages, in its discovery document, and in the apps before
+people sign up. Set it with `hermod-server setup`, on the web pages'
+**Branding** page (`/admin/server`, Owners only), and, for the name,
+description and accent colors, in the apps' **Server settings**.
+`config check` shows what is set.
+
+- **Name**, at most 64 characters: "Welcome to NAME" on the home page,
+  and NAME in every page's title and header. Without one, the domain.
+- **Description**: a sentence or two of plain text, at most 300
+  characters, under the welcome and shown by the apps before sign-up.
+- **Accent colors**: the color of links and buttons, one for the pages'
+  light theme and one for their dark theme, in any CSS form, such as
+  `#1d4ed8`, `rgb(29 78 216)` or `royalblue`. A color with less than
+  4.5 to 1 contrast against its theme's background (WCAG 2.2 AA) is
+  refused, with which background failed, such as "#8db4ff has 2.1 to 1
+  contrast with the light background, and needs at least 4.5 to 1 to be
+  readable. Choose a darker color." One color cannot pass against both
+  a light and a dark background, which is why there are two.
+- **Logo**: a PNG or WebP file of at most 256 KB and 512 by 512 pixels,
+  set with `hermod-server brand logo FILE` or on the Branding page, and
+  taken away with `brand logo --remove`. It is re-encoded, so only its
+  pixels are kept, served by the server itself, shown beside the name
+  with the name as its text, and used as the pages' icon. SVG is
+  refused, since it can carry scripts. The apps never show it.
+- **Languages** the community uses, by name or ISO 639-1 code, such as
+  "English, de".
+- **Location**: where the server is run from, which says whose laws
+  apply, such as "Run from Germany". Optional.
+- **Contact**: optional, and none to start with: an email address, a
+  staff account people can message in the app, or both. The account must
+  be a Moderator, Admin or Owner. Without a contact, reporting to staff
+  from the apps is the way to reach them, and other staff stay hidden.
+- **Terms of service** and **privacy policy**: optional plain text, each
+  on its own page, written on the Branding page.
+- **Publish the blocked servers**, with the reasons given with
+  `federation block DOMAIN --reason TEXT`: off to start with, and only
+  when federation is on.
+- **Publish the numbers**: how many accounts there are and how many
+  connected in the last 30 days. Off to start with.
+
+There is no custom CSS or HTML, and nothing is loaded from anywhere else.
+Every page ends with "Powered by Hermod", which Owners cannot take away.
 
 ## `[server]`
 

@@ -4,6 +4,11 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- `hermod-server setup`: a guided setup, first or again, one plain question at a time, with `--answers FILE` and `--dry-run`. It edits the config keeping its comments, shows the change line by line, copies the old file, runs `config check`, makes the Owner account, and lists the commands left to run. `scripts/install.sh` runs it.
+- The web pages carry the server's name ("Welcome to NAME", and NAME in every title), description, logo (`hermod-server brand logo FILE`, PNG or WebP, re-encoded) and accent colors, refused below 4.5 to 1 contrast. "Powered by Hermod" is on every page.
+- `/about`, `/about/privacy` (what the server can and cannot see), the Owners' terms and privacy policy, and `/admin/server` for Owners. The discovery document carries the server information; the blocked servers and the account numbers are published only when the Owners turn them on.
+- `federation block DOMAIN --reason TEXT`. `config check` shows the name and branding.
+
 - The nginx docs and sample site always pass `/.well-known/hermod` on to the server, and no longer offer serving a copy as a file: the document changes while the server runs.
 - Accept a device's lookup and restart key request when the device's clock is a little ahead of the server's. Restarts, recovery reads, private admission reviews and succession reads no longer stall silently because a device stamped the next second.
 - Keep pending contact checks quiet and identify a refusal to talk by its room and request, including across servers.
