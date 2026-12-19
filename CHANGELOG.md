@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Tell each app the server's talk time limit at login (`talk_seconds` in `welcome`), so it offers no longer limit for a new channel.
+
 - Apply text and voice history limits in the write that stores each item. Skip idle history, announcement and report cleanup writes. Migration 0063 indexes each room's history by kind.
 
 - `hermod-server setup`: a guided setup, first or again, one plain question at a time, with `--answers FILE` and `--dry-run`. It edits the config keeping its comments, shows the change line by line, copies the old file, runs `config check`, makes the Owner account, and lists the commands left to run. `scripts/install.sh` runs it.

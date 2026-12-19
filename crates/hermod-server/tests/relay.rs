@@ -1567,6 +1567,24 @@ async fn owners_run_the_server_and_choose_its_admins() {
         server.db.setting("talk_seconds").await.unwrap().as_deref(),
         Some("20")
     );
+    // A new login is told the limit, so its app offers nothing longer.
+    let sam_id = server.db.find_user("Sam").await.unwrap().unwrap().id;
+    let token = server
+        .db
+        .issue_token(sam_id, TokenKind::Device, "a device")
+        .await
+        .unwrap();
+    let (_, welcome) = first_reply(&server.url, token_login(&token, None)).await;
+    assert!(
+        matches!(
+            welcome,
+            ServerMessage::Welcome {
+                talk_seconds: 20,
+                ..
+            }
+        ),
+        "{welcome:?}"
+    );
     let admin = ChannelAdmin::local(&server.db).await;
     let room = channel_room("Hiking");
     send_room(

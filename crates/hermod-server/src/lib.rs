@@ -2589,6 +2589,7 @@ async fn login(
         device_list,
         motd,
         history: state.settings().history,
+        talk_seconds: state.settings().talk_seconds,
         keep,
         now: history::now(),
         server_name: state.settings().name,
