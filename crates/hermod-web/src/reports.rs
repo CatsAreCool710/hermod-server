@@ -759,6 +759,10 @@ async fn account_view(state: &AppState, s: &TokenUse, name: &str, f: Flash) -> R
         ),
         Err(e) => return internal(e),
     };
+    let email = match db.email_status(account.id).await {
+        Ok(e) => e.verified_at,
+        Err(e) => return internal(e),
+    };
     let action = account_path(&account.username);
     page(
         &format!("Account {}", plain(&account.username)),
@@ -775,6 +779,7 @@ async fn account_view(state: &AppState, s: &TokenUse, name: &str, f: Flash) -> R
                             None => "It is not on this server's staff.",
                         }
                     }
+                    li {"Email: " @if let Some(at)=email {"verified on " (hermod_server::clock::day(at))} @else {"none"}}
                     @if account.disabled { li { "It is disabled." } }
                     li {
                         @if account.suspended_until > now {

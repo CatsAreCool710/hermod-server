@@ -218,7 +218,7 @@ and **Reject** for each, and in the apps.
 ## Server invites
 
 An invite lets someone sign up even when sign-ups are closed or need
-approval, and their account works at once.
+approval. Any required verification and rules still apply.
 
 ```sh
 hermod-server invite create
@@ -1370,3 +1370,11 @@ The server compares both the device identifier and its key.
 A newer signed list that restores
 both cancels only that reason for removal. The server retains the
 signed correction for devices that missed it during the same epoch.
+
+## Verification, rules and recovery
+
+After setting up [email](configuration.md#email-delivery), use `hermod-server signups email require` or `hermod-server signups email off`. An Owner can also change the setting in the apps or on `/admin`. Set server rules separately from the message of the day with `hermod-server rules set FILE`. An empty file clears them. Sign-up requires agreement to the current text. The server saves the time and version and shows changed rules once at login.
+
+When required, verify before approval or login, including with an invite. Paste the six digits within 15 minutes. Five wrong tries end that code. Use **Send again** with the same address. Unverified sign-ups expire after 24 hours. The operator's `user add` skips verification. `user show NAME` reports only the verification date or none.
+
+Use **Account > Security** to verify a new address or remove one. **Forgot password** asks for the name and address again, then a code and any required authenticator or backup code. Logged-in devices can stop the request or approve the new password early. After the wait the password changes and other sessions end. Passkeys and two-step verification stay in place. To recover keys, use a linked device or recovery words. Starting over with new keys asks contacts to accept the change.

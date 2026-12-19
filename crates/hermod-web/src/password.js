@@ -1,4 +1,4 @@
-// The script of the three pages that handle passwords (log in, sign up,
+// The script of the pages that handle passwords (log in, sign up,
 // change password and passkeys). It runs OPAQUE in the browser, with the
 // same Rust code the apps use, compiled to WebAssembly: the password never
 // leaves this page. The forms still submit as plain HTML forms; this only
@@ -78,7 +78,7 @@
   // Sends the form without its passwords: disabled fields are not sent.
   function submitWithout(form, names) {
     for (const name of names) {
-      form.elements[name].disabled = true;
+      if (form.elements[name]) form.elements[name].disabled = true;
     }
     form.submit();
   }
@@ -127,15 +127,22 @@
       throw error;
     }
     const setup = new o.PasswordSetup(password);
-    const answer = await post("/signup/start", {
+    const reset = form.dataset.opaque === "reset";
+    const answer = await post(reset ? "/reset/start" : "/signup/start", reset ? {
+      ticket: form.elements.ticket.value,
+      second: form.elements.second?.value || null,
+      request: setup.request,
+    } : {
       username: form.elements.username.value,
+      email: form.elements.email?.value || null,
+      rules: form.elements.rules?.checked ? Number(form.elements.rules.value) : null,
       note: form.elements.note ? form.elements.note.value : "",
       invite: form.elements.invite ? form.elements.invite.value : "",
       request: setup.request,
     });
     set(form, "signup_id", answer.id);
     set(form, "record", setup.finish(password, answer.response));
-    submitWithout(form, ["password", "confirm"]);
+    submitWithout(form, ["password", "confirm", "second", "ticket", "invite", "email"]);
   }
 
   // --- change password ------------------------------------------------------
@@ -181,7 +188,7 @@
     return text.charAt(0).toUpperCase() + text.slice(1) + ".";
   }
 
-  const steps = { login: logIn, signup: signUp, change: changePassword };
+  const steps = { login: logIn, signup: signUp, reset: signUp, change: changePassword };
 
   for (const form of document.querySelectorAll("form[data-opaque]")) {
     const step = steps[form.dataset.opaque];

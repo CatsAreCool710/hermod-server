@@ -406,3 +406,9 @@ forwards a remote check over the signed server connection. The host
 signs the answer for that request, even if the user has no capacity
 row or ticket. It keeps local-only results on the host. A notice by
 itself cannot authorize deletion on a device.
+
+## Verification mail
+
+The SMTP relay receives the typed address and a plain six-digit code. Use a relay you trust and review its retention and logging. Hermod sends no conversation data, links or images. The database keeps keyed SHA-256 HMACs and timestamps. Someone with both the database and the separate key can test a guessed address. Account deletion removes its hash. Staff see only verification status and date. Addresses and codes stay out of federation, the directory, reports, the key log and application logs. Keep request bodies and shell arguments out of operator logs too.
+
+The bounded mail worker sends after the database write. Delivery is limited to one code a minute per address and network, five per address and twenty per network per day. Mail failures never block a login.

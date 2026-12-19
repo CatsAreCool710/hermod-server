@@ -469,6 +469,8 @@ async fn hello_on(ws: &mut Ws, hello: Hello) -> ServerMessage {
         } => {
             let (client, request) = hermod_opaque::register_start(&password).unwrap();
             let start = ClientMessage::SignupStart {
+                email: None,
+                rules: None,
                 username,
                 request,
                 protocol: PROTOCOL_VERSION,

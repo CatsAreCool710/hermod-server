@@ -35,6 +35,11 @@ const TOTP_STEP: u64 = 30;
 
 /// What a login remembers between its steps.
 pub(crate) enum Step {
+    WebReview {
+        session: i64,
+        snapshot: hermod_proto::record::Digest,
+        wait_seconds: u32,
+    },
     /// The password's OPAQUE login, waiting for the client's last message.
     Password {
         name: String,
@@ -52,10 +57,22 @@ pub(crate) enum Step {
         name: String,
         kind: NewAccount,
         invite: Option<String>,
+        email: Option<zeroize::Zeroizing<String>>,
+        rules: Option<u64>,
     },
     /// A password change: the login with the current password, waiting
     /// for its last message (with the new record).
     ChangePassword { user_id: i64, login: ServerLogin },
+    EmailCode {
+        user: i64,
+        operation: String,
+        generation: i64,
+    },
+    EmailPassword {
+        user: i64,
+        operation: String,
+        generation: i64,
+    },
 }
 
 /// The server's OPAQUE key and the logins between steps.
@@ -261,6 +278,11 @@ impl AppState {
             }
         };
         if found.pending {
+            if self.db.still_verifying(&found.account.username).await? {
+                return Err(AuthError::Invalid(
+                    "Verify your email address to finish signing up.".into(),
+                ));
+            }
             return Err(AuthError::Pending);
         }
         if found.account.disabled {
@@ -698,6 +720,17 @@ pub(crate) async fn connection_signup(
     };
     match accounts::signup_finish(state, addr, &id, &record).await {
         Ok(accounts::Signed::Active(account)) => Some(account),
+        Ok(accounts::Signed::Verifying(account)) => {
+            send(
+                tx,
+                ServerMessage::Email {
+                    event: hermod_proto::email::Event::SignupCode {
+                        username: account.username,
+                    },
+                },
+            );
+            None
+        }
         Ok(accounts::Signed::Pending(account)) => {
             let address = format!("{}@{}", account.username, state.config.domain);
             send(tx, ServerMessage::SignupPending { address });
@@ -722,6 +755,8 @@ mod tests {
                 name: "kim".into(),
                 kind: NewAccount::Active { admin: false },
                 invite: None,
+                email: None,
+                rules: None,
             })
             .unwrap();
         assert!(auth.take(&id).is_some());

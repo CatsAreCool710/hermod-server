@@ -7,6 +7,10 @@ publish.workspace = true
 license.workspace = true
 description = "The Hermod push-to-talk relay: everything but the web pages and the command line"
 
+[features]
+# Only the web integration tests inject an in-memory mail transport.
+test-mail = []
+
 [build-dependencies]
 hermod-build = { path = "../../protocol/crates/hermod-build" }
 
@@ -35,6 +39,9 @@ serde_json = { version = "1.0.157", features = ["raw_value"] }
 # system.
 rand = "0.10.5"
 sha2 = "0.11.3"
+hmac = "0.13.0"
+zeroize = "1.9.2"
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-platform-verifier"] }
 base64 = "0.23.1"
 governor = "0.10.4"
 # The waits between tries to reach another server.

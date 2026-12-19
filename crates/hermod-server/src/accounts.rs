@@ -25,6 +25,7 @@ pub enum Signed {
     Active(Account),
     /// It waits for an admin to approve it.
     Pending(Account),
+    Verifying(Account),
 }
 
 /// Which part of a sign-up a problem is with, for a form to point at.
@@ -60,6 +61,8 @@ pub struct Signup<'a> {
     /// A server invitation's code: lets the account in at once whatever
     /// the sign-up setting.
     pub invite: Option<&'a str>,
+    pub email: Option<&'a str>,
+    pub rules: Option<u64>,
 }
 
 /// The first step of a sign-up, as the server's sign-up setting allows or
@@ -76,6 +79,29 @@ pub async fn signup_start(
 ) -> Result<(String, Vec<u8>), SignupError> {
     if !state.limits.allow(addr) {
         return Err(SignupError::TooMany);
+    }
+    state
+        .db
+        .expire_verifications()
+        .await
+        .map_err(SignupError::Internal)?;
+    let policy = state.email_policy().await.map_err(SignupError::Internal)?;
+    if s.rules != policy.agreement() {
+        return Err(SignupError::Problem {
+            field: None,
+            message: "Read and agree to the current server rules.".into(),
+        });
+    }
+    if policy.require
+        && state
+            .mailer()
+            .and_then(|m| m.parse(s.email.unwrap_or_default()))
+            .is_err()
+    {
+        return Err(SignupError::Problem {
+            field: None,
+            message: crate::email::INVALID.into(),
+        });
     }
     let mode = state
         .db
@@ -155,6 +181,12 @@ pub async fn signup_start(
             name,
             kind,
             invite: invite.map(str::to_string),
+            email: if policy.require {
+                s.email.map(|s| zeroize::Zeroizing::new(s.to_string()))
+            } else {
+                None
+            },
+            rules: s.rules,
         })
         .map_err(|e| problem(None, e.to_string()))?;
     Ok((id, response))
@@ -172,21 +204,33 @@ pub async fn signup_finish(
         field,
         message: capitalize(&message),
     };
-    let Some(Step::Signup { name, kind, invite }) = state.auth.take(id) else {
+    let Some(Step::Signup {
+        name,
+        kind,
+        invite,
+        email,
+        rules,
+    }) = state.auth.take(id)
+    else {
         return Err(problem(None, AuthError::Expired.to_string()));
     };
     let record = hermod_opaque::registration_record(upload)
         .map_err(|_| problem(None, "Sign-up failed. Try again.".into()))?;
     let pending = matches!(kind, NewAccount::Pending { .. });
+    let registration = state
+        .registration(email.as_ref().map(|a| a.as_str()), rules, addr)
+        .await
+        .map_err(|e| problem(None, e.to_string()))?;
     let account = match state
         .db
-        .create_account_with_record(
+        .register(
             &name,
             &record,
             kind,
             invite.as_deref(),
             // How the operator starts new accounts.
             state.config.federation.new_accounts == crate::config::NewAccounts::Local,
+            Some(&registration),
         )
         .await
     {
@@ -210,6 +254,10 @@ pub async fn signup_finish(
             return Err(problem(field, text));
         }
     };
+    if let Some(code) = registration.code {
+        state.deliver_code(account.id, code, true);
+        return Ok(Signed::Verifying(account));
+    }
     let logged = state.config.log_addr(addr, false);
     if pending {
         tracing::info!(

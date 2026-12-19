@@ -393,9 +393,12 @@ pub(crate) async fn login_code(
                 &Flash::Field("code", problem),
             )
         }
-        Err(CodeError::Failed(e)) => {
-            crate::web::login_form("", &form.next, Flash::Problem(capitalize(&e.to_string())))
-        }
+        Err(CodeError::Failed(e)) => crate::web::login_form(
+            state.email_policy().await.is_ok_and(|p| p.password_reset),
+            "",
+            &form.next,
+            Flash::Problem(capitalize(&e.to_string())),
+        ),
     }
 }
 

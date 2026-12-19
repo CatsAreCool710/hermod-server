@@ -28,6 +28,7 @@ mod channel_control;
 pub(crate) mod deletion;
 mod delivery;
 mod dues;
+pub(crate) mod email;
 mod federation;
 mod freezes;
 mod generations;
@@ -54,6 +55,7 @@ mod staff;
 mod standing;
 mod succession;
 pub use freezes::RestrictionBy;
+pub use succession::{WebProof, WebReview};
 mod tickets;
 mod uploads;
 pub use accounts::NewInvite;
@@ -876,6 +878,19 @@ impl Db {
         invite: Option<&str>,
         local: bool,
     ) -> Result<Account, AuthError> {
+        self.register(username, record, kind, invite, local, None)
+            .await
+    }
+
+    pub(crate) async fn register(
+        &self,
+        username: &str,
+        record: &[u8],
+        kind: NewAccount,
+        invite: Option<&str>,
+        local: bool,
+        registration: Option<&email::Registration>,
+    ) -> Result<Account, AuthError> {
         let username = check_username(username)?;
         let (admin, pending, note) = match kind {
             NewAccount::Active { admin } => (admin, false, String::new()),
@@ -932,6 +947,11 @@ impl Db {
             .await
             .map_err(anyhow::Error::from)?;
             return Err(AuthError::LooksLike(other.unwrap_or_default()));
+        }
+        if let (Some(registration), Ok(done)) = (registration, &result) {
+            registration
+                .apply(&mut tx, done.last_insert_rowid(), pending)
+                .await?;
         }
         let result = match result {
             Ok(done) => tx.commit().await.map(|()| done),
@@ -1225,12 +1245,13 @@ impl Db {
     }
 
     pub async fn pending_signups(&self) -> anyhow::Result<Vec<hermod_proto::PendingSignup>> {
-        let rows = sqlx::query("SELECT username, signup_note, created_at FROM users WHERE pending = 1 ORDER BY created_at, username")
+        let rows = sqlx::query("SELECT username, signup_note, created_at, verified_at FROM users WHERE pending = 1 AND verify_until IS NULL ORDER BY created_at, username")
             .fetch_all(&self.pool)
             .await?;
         Ok(rows
             .into_iter()
             .map(|r| hermod_proto::PendingSignup {
+                verified_at: r.get("verified_at"),
                 name: r.get("username"),
                 note: r.get("signup_note"),
                 requested_at: r.get("created_at"),
@@ -1241,7 +1262,7 @@ impl Db {
     /// Lets a waiting sign-up in. Returns false if there is no such request.
     pub async fn approve_signup(&self, username: &str) -> anyhow::Result<bool> {
         let done = sqlx::query(
-            "UPDATE users SET pending = 0, signup_note = '' WHERE name_key = ? AND pending = 1",
+            "UPDATE users SET pending = 0, signup_note = '' WHERE name_key = ? AND pending = 1 AND verify_until IS NULL",
         )
         .bind(hermod_proto::user_key(username))
         .execute(&self.pool)
@@ -1251,10 +1272,12 @@ impl Db {
 
     /// Turns a waiting sign-up away, deleting it.
     pub async fn reject_signup(&self, username: &str) -> anyhow::Result<bool> {
-        let done = sqlx::query("DELETE FROM users WHERE name_key = ? AND pending = 1")
-            .bind(hermod_proto::user_key(username))
-            .execute(&self.pool)
-            .await?;
+        let done = sqlx::query(
+            "DELETE FROM users WHERE name_key = ? AND pending = 1 AND verify_until IS NULL",
+        )
+        .bind(hermod_proto::user_key(username))
+        .execute(&self.pool)
+        .await?;
         Ok(done.rows_affected() > 0)
     }
 
@@ -1619,25 +1642,44 @@ impl Db {
         &self,
         ids: &[i64],
     ) -> anyhow::Result<std::collections::HashMap<i64, Account>> {
+        Self::accounts_in(&mut *self.pool.acquire().await?, ids).await
+    }
+
+    async fn accounts_in(
+        conn: &mut sqlx::SqliteConnection,
+        ids: &[i64],
+    ) -> anyhow::Result<std::collections::HashMap<i64, Account>> {
         let sql = format!(
             "SELECT {ACCOUNT_COLUMNS} FROM users WHERE pending = 0 AND id IN (SELECT value FROM json_each(?))"
         );
         let rows = sqlx::query(&sql)
             .bind(serde_json::to_string(ids)?)
-            .fetch_all(&self.pool)
+            .fetch_all(conn)
             .await?;
         Ok(rows.iter().map(account_from).map(|a| (a.id, a)).collect())
     }
 
-    /// Which of the tokens `ids` are still there and unexpired.
-    pub async fn live_tokens(&self, ids: &[i64]) -> anyhow::Result<std::collections::HashSet<i64>> {
+    /// Read both halves of a session from one snapshot. Password changes
+    /// and email resets advance the generation and revoke tokens in one
+    /// write. Seeing only the revocation misreports a device logout.
+    pub(crate) async fn session_snapshot(
+        &self,
+        users: &[i64],
+        ids: &[i64],
+    ) -> anyhow::Result<(
+        std::collections::HashMap<i64, Account>,
+        std::collections::HashSet<i64>,
+    )> {
+        let mut tx = self.pool.begin().await?;
+        let accounts = Self::accounts_in(&mut tx, users).await?;
         let found: Vec<i64> = sqlx::query_scalar(
             "SELECT id FROM tokens WHERE expires_at > unixepoch() AND id IN (SELECT value FROM json_each(?))",
         )
         .bind(serde_json::to_string(ids)?)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
-        Ok(found.into_iter().collect())
+        tx.commit().await?;
+        Ok((accounts, found.into_iter().collect()))
     }
 
     /// Logs out every device and browser of an account but the one with
@@ -3533,6 +3575,9 @@ mod tests {
             (56, "36a4745251cf0ff1"),
             (57, "e16a616e3b7c82b3"),
             (58, "77fd751d265538f2"),
+            (59, "89aff65862a6bc54"),
+            (60, "250c7d3e7a92f9cb"),
+            (61, "f4e7df536eb21728"),
         ];
         let found = MIGRATOR
             .iter()
@@ -3855,14 +3900,13 @@ mod tests {
             .unwrap()
             .unwrap()
             .token_id;
-        assert_eq!(
-            db.live_tokens(&[id, 999])
-                .await
-                .unwrap()
-                .into_iter()
-                .collect::<Vec<_>>(),
-            [id]
-        );
+        let (before, live) = db.session_snapshot(&[kim.id], &[id, 999]).await.unwrap();
+        assert_eq!(live.into_iter().collect::<Vec<_>>(), [id]);
+        assert_eq!(before[&kim.id].auth_generation, 3);
+        db.set_password("Kim", &new_secret()).await.unwrap();
+        let (after, live) = db.session_snapshot(&[kim.id], &[id, 999]).await.unwrap();
+        assert!(live.is_empty());
+        assert_eq!(after[&kim.id].auth_generation, 4);
     }
 
     #[tokio::test]

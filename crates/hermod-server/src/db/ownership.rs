@@ -2468,6 +2468,88 @@ pub(super) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn email_wait_for_web_closure_stops_rechecks_or_applies_succession() -> anyhow::Result<()>
+    {
+        use crate::db::{TokenKind, WebProof};
+        use hermod_proto::email::{Kind, Request};
+        for action in ["stop", "changed", "apply"] {
+            let pair = Pair::setup().await?;
+            pair.designate().await?;
+            let db = &pair.db;
+            let state = crate::AppState::open(config().into(), db.clone(), false).await?;
+            let before = db.channel_by_room(room()).await?;
+            let web = db.issue_token(pair.kim, TokenKind::Web, "web").await?;
+            let login = db.use_token(&web, TokenKind::Web).await?.unwrap();
+            let review = state.web_review(&login).await?;
+            assert!(review.outcomes.iter().any(|s| s.contains("passes to")));
+            assert_eq!(review.wait_seconds, 3600);
+            let pw = "a password";
+            let peer = "192.0.2.1";
+            let (client, request) = hermod_opaque::login_start(pw)?;
+            let (login_id, response) = state.password_login_start(peer, "Kim", &request).await?;
+            let proof = client.finish(pw, &response)?;
+            let due = state
+                .schedule_closure(
+                    &login,
+                    &review.ticket,
+                    WebProof {
+                        peer,
+                        name: "Kim",
+                        login: &login_id,
+                        finalization: &proof,
+                        second: "",
+                    },
+                )
+                .await?;
+            assert!(due > crate::history::now());
+            state.email_tick().await?;
+            let pending = db.email_status(pair.kim).await?.pending;
+            assert!(pending.len() == 1 && pending[0].kind == Kind::Closure);
+            assert!(db.channel_by_room(room()).await? == before);
+            if action == "stop" {
+                state
+                    .email_account(
+                        pair.kim,
+                        peer,
+                        Request::Stop {
+                            kind: Kind::Closure,
+                            id: pending[0].id.clone(),
+                        },
+                    )
+                    .await;
+            } else if action == "changed" {
+                sqlx::query("UPDATE account_lifetimes SET revision=revision+1 WHERE account=?")
+                    .bind(pair.kim)
+                    .execute(&db.pool)
+                    .await?;
+            }
+            sqlx::query("UPDATE web_closures SET due=0")
+                .execute(&db.pool)
+                .await?;
+            state.email_tick().await?;
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM web_closures")
+                    .fetch_one(&db.pool)
+                    .await?,
+                0
+            );
+            assert!(db.find_user("Sam").await?.is_some());
+            if action == "apply" {
+                assert!(db.find_user("Kim").await?.is_none());
+                let inherited = db.channel_by_room(room()).await?.unwrap().1.unwrap();
+                assert_eq!(
+                    inherited.admins(None).unwrap().roster.admins,
+                    [admin(&pair.candidate)]
+                );
+            } else {
+                assert!(db.use_token(&web, TokenKind::Web).await?.is_some());
+                assert!(db.channel_by_room(room()).await? == before);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn only_an_active_suspension_of_the_closing_private_owner_overrides_a_grant()
     -> anyhow::Result<()> {
         use crate::db::{Maker, RestrictionBy};

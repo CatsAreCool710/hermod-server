@@ -817,3 +817,26 @@ bind = "[::]:7373"
 cert = "/etc/hermod/tls/fullchain.pem"
 key = "/etc/hermod/tls/privkey.pem"
 ```
+
+## Email delivery
+
+Mail and password reset start off. To enable mail, configure the relay on the host and restart the server. Save the SMTP password as text in its own file. Generate a separate file of exactly 32 random bytes for the address and code HMAC key. Restrict both files to the server user. Keep the key stable and backed up separately from the database. Losing it prevents existing addresses from matching.
+
+```toml
+[email]
+enabled = true
+host = "smtp.example.org"
+port = 587
+tls = "starttls"
+username = "hermod@example.org"
+from = "Hermod <hermod@example.org>"
+password_file = "/etc/hermod/smtp-password"
+key_file = "/etc/hermod/email-key"
+password_reset = false
+accounts_per_address = 1
+wait_seconds = 3600
+```
+
+Use `starttls` for required STARTTLS or `tls` for implicit TLS, normally on port 465. Sending stops if certificate checks fail. Test delivery with **Send a test email** on `/admin` or `hermod-server email test ADDRESS`. Prefer the form if the shell records arguments. The server reports the delivery result without printing the raw SMTP reply.
+
+An Owner can override the account limit, reset setting and shared wait in server settings. The database takes precedence over the file. A wait of 0 applies a request immediately. The maximum is 604800 seconds (7 days). The same wait applies to deletion from the web even when password reset is off.
