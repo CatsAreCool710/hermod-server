@@ -149,15 +149,21 @@ impl Recording {
 }
 
 /// Sends a finished recording to be stored, or drops it if too many wait.
-pub(crate) fn queue_recording(recorder: &RecorderTx, mut recording: Recording) {
+pub(crate) fn queue_recording(
+    recorder: &RecorderTx,
+    mut recording: Recording,
+    permit: crate::db::Permit,
+) {
     recording.finish();
-    if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = recorder.try_send(recording) {
+    if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
+        recorder.try_send((recording, permit))
+    {
         tracing::warn!("too many recordings waiting to be stored; one turn was not kept");
     }
 }
 
 /// Where finished recordings go to be stored.
-pub(crate) type RecorderTx = tokio::sync::mpsc::Sender<Recording>;
+pub(crate) type RecorderTx = tokio::sync::mpsc::Sender<(Recording, crate::db::Permit)>;
 
 /// How much of a room's history is kept: the server's setting, lowered by
 /// a channel's signed rules or by the people of a contact conversation.
@@ -198,39 +204,42 @@ pub(crate) fn person(room: Retention, keep: Retention) -> Retention {
 /// ([`crate::rooms::Rooms::drop_recorder`]) and everything waiting is
 /// stored.
 pub(crate) fn start_recorder(state: &AppState) -> tokio::task::JoinHandle<()> {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Recording>(RECORDER_QUEUE);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(RECORDER_QUEUE);
     state.rooms.lock().set_recorder(tx);
     let state = state.clone();
     tokio::spawn(async move {
-        while let Some(r) = rx.recv().await {
-            if let Err(e) = store_recording(&state, r).await {
+        while let Some((r, permit)) = rx.recv().await {
+            if let Err(e) = store_recording(&state, r, &permit).await {
                 tracing::error!("storing a turn: {e:#}");
             }
         }
     })
 }
 
-async fn store_recording(state: &AppState, r: Recording) -> anyhow::Result<()> {
-    // The room may have been closed while the turn went on.
-    if state.db.room_epoch(&r.room).await?.is_none() {
-        return Ok(());
-    }
+pub(crate) async fn store_recording(
+    state: &AppState,
+    r: Recording,
+    permit: &crate::db::Permit,
+) -> anyhow::Result<()> {
     // Over the talker's limit: it was live only.
     if !state.throttle.store(r.user_id, r.note.len() + r.bytes) {
         return Ok(());
     }
-    // None: the channel moved away from the room as the turn went on.
+    // Check the room and admission inside the write, after queueing.
     let Some(turn) = state
         .db
-        .store_turn(crate::db::NewTurn {
-            room: &r.room,
-            owner: r.owner.as_deref(),
-            at: r.at,
-            note: &r.note,
-            frames: &r.frames,
-            epoch: r.epoch,
-            millis: r.millis,
-        })
+        .store_turn_from(
+            crate::db::NewTurn {
+                room: &r.room,
+                owner: r.owner.as_deref(),
+                at: r.at,
+                note: &r.note,
+                frames: &r.frames,
+                epoch: r.epoch,
+                millis: r.millis,
+            },
+            Some(permit),
+        )
         .await?
     else {
         return Ok(());

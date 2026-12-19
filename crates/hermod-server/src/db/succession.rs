@@ -898,3 +898,249 @@ pub(super) async fn designation(
     }
     Ok((Some(grant), Some(place)))
 }
+
+/// A browser sees public names and numbered private holdings, never
+/// a channel key or an internal channel identifier.
+pub struct WebReview {
+    pub ticket: String,
+    pub outcomes: Vec<String>,
+    pub wait_seconds: u32,
+}
+
+async fn web_snapshot(
+    conn: &mut SqliteConnection,
+    user: i64,
+    generation: i64,
+    host: &str,
+) -> anyhow::Result<(Digest, Vec<String>)> {
+    let account = sqlx::query(
+        "SELECT a.incarnation,a.revision,u.name_key,u.identity FROM users u
+        JOIN account_lifetimes a ON a.account=u.id WHERE u.id=? AND u.auth_generation=?
+        AND NOT u.disabled AND NOT u.pending AND NOT a.fenced AND u.suspended_until<=unixepoch()",
+    )
+    .bind(user)
+    .bind(generation)
+    .fetch_one(&mut *conn)
+    .await?;
+    let lifetime: &[u8] = account.try_get("incarnation")?;
+    let address = format!("{}@{host}", account.try_get::<&str, _>("name_key")?);
+    let rows = sqlx::query(
+        "SELECT o.channel,o.holding,c.room_id,c.name,c.name IS NULL AS private,
+        h.creation,h.origin,h.host,h.roster,h.policy,h.transition,x.revision,
+        (SELECT count(*) FROM channel_owners q WHERE q.channel=c.id AND q.active) AS owners
+        FROM channel_owners o JOIN channels c ON c.id=o.channel
+        JOIN authority_heads h ON h.channel=c.id JOIN channel_controls x ON x.channel=c.id
+        WHERE o.incarnation=? ORDER BY o.holding",
+    )
+    .bind(lifetime)
+    .fetch_all(&mut *conn)
+    .await?;
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM channel_owners WHERE incarnation=?")
+        .bind(lifetime)
+        .fetch_one(&mut *conn)
+        .await?;
+    ensure!(rows.len() == total as usize, UNVERIFIED);
+    let mut outcomes = Vec::new();
+    let mut reviewed = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        ensure!(
+            authority::verified(conn, row.try_get("room_id")?).await?,
+            UNVERIFIED
+        );
+        let head = authority_at(row)?;
+        let holding = Id(row.try_get::<&[u8], _>("holding")?.try_into()?);
+        let name = row
+            .try_get::<Option<String>, _>("name")?
+            .unwrap_or_else(|| format!("Private channel {}", i + 1));
+        let owners: i64 = row.try_get("owners")?;
+        let owner = authority::principal(conn, &address, host)
+            .await?
+            .context(UNVERIFIED)?;
+        let mut grant = None;
+        let outcome = if owners > 1 {
+            "stays with the other Owners".to_string()
+        } else if let (Some(consent), _) =
+            designation(conn, &head, row.try_get("channel")?, holding, &owner).await?
+        {
+            let (candidate, _, _) = nominee(&consent, &owner)?;
+            grant = Some(consent.digest());
+            format!("passes to {}", candidate.address)
+        } else {
+            "ends".into()
+        };
+        outcomes.push(format!("{name} — {outcome}."));
+        reviewed.push((holding, head, grant, owners));
+    }
+    let data = serde_json::to_vec(&(
+        address,
+        generation,
+        lifetime,
+        account.try_get::<i64, _>("revision")?,
+        account.try_get::<Option<String>, _>("identity")?,
+        reviewed,
+        &outcomes,
+    ))?;
+    Ok((Digest::of("reviewed web self-closure", &[&data]), outcomes))
+}
+
+impl crate::AppState {
+    pub async fn web_review(&self, login: &super::TokenUse) -> anyhow::Result<WebReview> {
+        let user = &login.account;
+        let mut tx = self.db.pool.begin().await?;
+        let (snapshot, outcomes) =
+            web_snapshot(&mut tx, user.id, user.auth_generation, &self.config.domain).await?;
+        let wait_seconds = super::email::policy(&mut tx, &self.config.email)
+            .await?
+            .wait_seconds;
+        tx.commit().await?;
+        let ticket = self.auth.put(crate::auth::Step::WebReview {
+            session: login.token_id,
+            snapshot,
+            wait_seconds,
+        })?;
+        Ok(WebReview {
+            ticket,
+            outcomes,
+            wait_seconds,
+        })
+    }
+
+    /// Both the browser session and a new OPAQUE login must name this
+    /// exact user. Neither the review nor the login can be reused.
+    pub async fn schedule_closure(
+        &self,
+        login: &super::TokenUse,
+        review: &str,
+        proof: WebProof<'_>,
+    ) -> anyhow::Result<i64> {
+        let Some(crate::auth::Step::WebReview {
+            session,
+            snapshot,
+            wait_seconds,
+        }) = self.auth.take(review)
+        else {
+            anyhow::bail!(UNVERIFIED)
+        };
+        ensure!(
+            session == login.token_id && login.account.username == proof.name,
+            UNVERIFIED
+        );
+        let account = match self
+            .password_login_finish(proof.peer, proof.login, proof.finalization)
+            .await?
+        {
+            crate::auth::LoginStep::Done(account) => account,
+            crate::auth::LoginStep::SecondFactor { id, .. } => self
+                .login_code(proof.peer, &id, proof.second)
+                .await
+                .ok()
+                .context(UNVERIFIED)?,
+        };
+        ensure!(
+            account.id == login.account.id
+                && account.auth_generation == login.account.auth_generation,
+            UNVERIFIED
+        );
+        let user = account.id;
+        let mut tx = self.db.begin_write().await?;
+        ensure!(
+            web_snapshot(&mut tx, user, account.auth_generation, &self.config.domain)
+                .await?
+                .0
+                == snapshot,
+            UNVERIFIED
+        );
+        ensure!(
+            super::email::policy(&mut tx, &self.config.email)
+                .await?
+                .wait_seconds
+                == wait_seconds,
+            UNVERIFIED
+        );
+        let due = crate::history::now() + i64::from(wait_seconds);
+        let op = super::new_secret();
+        sqlx::query(
+            "INSERT INTO web_closures(account,operation,generation,snapshot,due) VALUES(?,?,?,?,?)",
+        )
+        .bind(user)
+        .bind(&op)
+        .bind(account.auth_generation)
+        .bind(snapshot.0.as_slice())
+        .bind(due)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        use hermod_proto::email::{Event, Kind, Pending};
+        self.email_notice(
+            user,
+            Event::Notice {
+                pending: Pending {
+                    kind: Kind::Closure,
+                    id: op.clone(),
+                    applies_at: Some(due),
+                },
+            },
+        );
+        if wait_seconds == 0 {
+            self.apply_web_closure(user, &op).await?;
+        }
+        Ok(due)
+    }
+
+    pub(crate) async fn apply_web_closure(&self, user: i64, op: &str) -> anyhow::Result<()> {
+        let host = &self.config.domain;
+        let (key, signer) = crate::federation::keys::signing_key(
+            &self.db,
+            &self.config.federation,
+            crate::history::now(),
+        )
+        .await?;
+        let mut tx = self.db.begin_write().await?;
+        let Some(row)=sqlx::query("DELETE FROM web_closures WHERE account=? AND operation=? AND due<=? RETURNING snapshot,generation")
+            .bind(user).bind(op).bind(crate::history::now()).fetch_optional(&mut *tx).await? else{return Ok(())};
+        let (current, _) = web_snapshot(&mut tx, user, row.try_get("generation")?, host).await?;
+        if current.0 != row.try_get::<&[u8], _>("snapshot")? {
+            tx.commit().await?;
+            self.email_notice(user,hermod_proto::email::Event::Problem{message:"Your channels changed. Account deletion was canceled. Review the channels again.".into()});
+            return Ok(());
+        }
+        let before =
+            sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(sequence),0) FROM member_notices")
+                .fetch_one(&mut *tx)
+                .await?;
+        let ending = EndAccount {
+            id: user,
+            host,
+            key: &key,
+            signer: &signer,
+            admin: "Self-closure",
+            operation: None,
+        };
+        let (ended, contacts) = self.db.close_account_in(&mut tx, ending).await?;
+        let messages = notices::ready(&mut tx, before).await?;
+        tx.commit().await?;
+        {
+            let mut hub = self.hub.lock();
+            for conn in hub.conns_of_id(user) {
+                hub.kick_conn(conn, "Your account was deleted.")
+            }
+        }
+        for room in ended {
+            self.rooms.lock().closed(&room)
+        }
+        for room in contacts {
+            self.rooms.lock().detach(&room)
+        }
+        self.rooms.lock().stop_paused();
+        notices::deliver(self, messages);
+        Ok(())
+    }
+}
+
+pub struct WebProof<'a> {
+    pub name: &'a str,
+    pub peer: &'a str,
+    pub login: &'a str,
+    pub finalization: &'a [u8],
+    pub second: &'a str,
+}

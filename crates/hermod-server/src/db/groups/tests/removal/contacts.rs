@@ -117,6 +117,40 @@ fn config() -> Arc<Config> {
     })
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activity_matches_both_confirmed_contact_lifetimes() -> anyhow::Result<()> {
+    let db = Db::open_in_memory().await?;
+    let server = AppState::open(config(), db.clone(), false).await?;
+    let PendingRoom {
+        kim,
+        bo,
+        channel,
+        at,
+        ..
+    } = prepare(&server, None, "bo").await?;
+    confirm(&server, &kim, &bo, &channel, &at).await?;
+    let r = &at.group.room;
+    let permit = db
+        .send_permit(r, kim.user, Some(&kim.session), None)
+        .await?
+        .unwrap();
+    for column in ["recipient", "inviter"] {
+        let mut tx = db.begin_write().await?;
+        assert_eq!(permit.activity(&mut tx).await?, Some(false));
+        let sql = format!("UPDATE contact_rooms SET {column}=? WHERE room=?");
+        sqlx::query(&sql)
+            .bind(Id::fresh().0.as_slice())
+            .bind(r)
+            .execute(&mut *tx)
+            .await?;
+        assert!(!Db::mark_activity(&mut tx, &permit, 100).await?);
+        tx.rollback().await?;
+    }
+    db.note_said(&permit, 100).await?;
+    assert_eq!(db.refreshes_due(160, 60).await?, [(r.clone(), Some(1))]);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_offline_contact_ends_before_its_first_join_and_only_once() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;

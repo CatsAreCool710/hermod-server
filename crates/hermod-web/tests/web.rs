@@ -15,6 +15,9 @@ struct Site {
 }
 
 async fn start() -> Site {
+    start_with_email(Default::default()).await
+}
+async fn start_with_email(email: hermod_server::email::Settings) -> Site {
     let db = Db::open_in_memory().await.unwrap();
     // Root owns the server, and so is an admin too.
     db.create_account("Rae", PASSWORD, NewAccount::Active { admin: true }, false)
@@ -22,9 +25,14 @@ async fn start() -> Site {
         .unwrap();
     db.set_owner("Rae", true).await.unwrap();
     db.create_user("Kim", PASSWORD).await.unwrap();
+    serve_test_db(db, email).await
+}
+
+async fn serve_test_db(db: Db, email: hermod_server::email::Settings) -> Site {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let config = Config {
+        email,
         domain: "example.org".into(),
         ..Config::default()
     };
@@ -92,7 +100,7 @@ impl Site {
         let text = res.text().await.unwrap();
         (
             status,
-            serde_json::from_str(&text).unwrap_or_else(|_| panic!("not JSON: {text}")),
+            serde_json::from_str(&text).unwrap_or_else(|_| panic!("expected JSON")),
         )
     }
 
@@ -165,7 +173,7 @@ impl Site {
 fn field(page: &str, name: &str) -> String {
     let at = page
         .find(&format!("name=\"{name}\" value=\""))
-        .unwrap_or_else(|| panic!("no {name} in {page}"));
+        .unwrap_or_else(|| panic!("missing hidden field {name}"));
     let rest = &page[at + name.len() + 15..];
     rest[..rest.find('"').unwrap()].to_string()
 }
@@ -1384,4 +1392,306 @@ async fn private_report_html_never_has_a_routing_id_or_an_unverified_action() {
         );
     }
     assert!(!format!("{:?}", site.db.audit_list(0).await.unwrap()).contains(&room));
+}
+
+#[tokio::test]
+async fn email_invite_still_needs_consent_and_a_code() {
+    use hermod_server::email::Settings;
+    let (settings, stub) = Settings::for_test();
+    let site = start_with_email(settings.clone()).await;
+    site.db
+        .change_email_policy(
+            &settings,
+            None,
+            hermod_proto::email::Change {
+                require: Some(true),
+                rules: Some("Be kind.".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let invite = site.db.create_invite(None, 1, 1).await.unwrap();
+    let (_, resume) = site.get("/signup/code", None).await;
+    assert!(
+        resume.contains("Account name")
+            && resume.contains("Send again")
+            && !resume.contains("<script")
+    );
+    let (_, form) = site.get("/signup?invite=ignored", None).await;
+    assert!(
+        form.contains("Invite code")
+            && form.contains("Email address")
+            && form.contains("Be kind.")
+            && !form.contains("ignored")
+    );
+    let (client, request) = hermod_opaque::register_start(PASSWORD).unwrap();
+    let mut data = serde_json::json!({"username":"Bo","invite":invite.code,"email":"bo@example.org","request":hermod_proto::to_b64(&request)});
+    assert_ne!(
+        site.json("/signup/start", None, data.clone()).await.0,
+        StatusCode::OK
+    );
+    data["rules"] = 1.into();
+    let (status, start) = site.json("/signup/start", None, data).await;
+    assert_eq!(status, StatusCode::OK);
+    let reply = hermod_proto::from_b64(start["response"].as_str().unwrap()).unwrap();
+    let record = hermod_proto::to_b64(&client.finish(PASSWORD, &reply).unwrap());
+    let page = site
+        .post(
+            "/signup",
+            None,
+            &[
+                ("username", "Bo"),
+                ("signup_id", start["id"].as_str().unwrap()),
+                ("record", &record),
+            ],
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("Send again") && page.contains("autofocus") && !page.contains("<script"));
+    assert!(!page.contains("bo@example.org") && !page.contains(&invite.code));
+    assert!(site.db.find_user("Bo").await.unwrap().is_none());
+    let code = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some((_, message)) = stub.messages().await.last() {
+                return message.split_once("\r\n\r\n").unwrap().1.trim().to_string();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let done = site
+        .post(
+            "/signup/code",
+            None,
+            &[("action", "check"), ("username", "Bo"), ("code", &code)],
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(done.contains("Email verified") && !done.contains(&code));
+    assert!(site.db.find_user("Bo").await.unwrap().is_some());
+    site.log_in("Bo").await;
+    assert!(site.get("/login", None).await.1.contains("Forgot password"));
+    let page = site
+        .post(
+            "/reset",
+            None,
+            &[
+                ("action", "send"),
+                ("username", "Bo"),
+                ("email", "sam@example.org"),
+            ],
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("If that address belongs") && !page.contains("<script"));
+}
+
+#[tokio::test]
+async fn email_web_closure_needs_fresh_login_and_can_be_stopped() {
+    let site = start().await;
+    let kim = site.log_in("Kim").await;
+    let review = site
+        .post(
+            "/account/delete",
+            Some(&kim),
+            &[("action", "review"), ("csrf", &kim.csrf)],
+        )
+        .await;
+    assert!(review.headers().contains_key("content-security-policy"));
+    let page = review.text().await.unwrap();
+    assert!(
+        page.contains("Your channels")
+            && page.contains("integrity=")
+            && page.contains("JavaScript")
+    );
+    let (client, request) = hermod_opaque::login_start(PASSWORD).unwrap();
+    let (_, start) = site
+        .json(
+            "/login/start",
+            None,
+            serde_json::json!({"username":"Kim","request":hermod_proto::to_b64(&request)}),
+        )
+        .await;
+    let response = hermod_proto::from_b64(start["response"].as_str().unwrap()).unwrap();
+    let proof = hermod_proto::to_b64(&client.finish(PASSWORD, &response).unwrap());
+    let page = site
+        .post(
+            "/account/delete",
+            Some(&kim),
+            &[
+                ("action", "delete"),
+                ("csrf", &kim.csrf),
+                ("review", &field(&page, "review")),
+                ("username", "Kim"),
+                ("login_id", start["id"].as_str().unwrap()),
+                ("finalization", &proof),
+            ],
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("Stop it") && page.contains("Deletion requested"));
+    let id = site.db.find_user("Kim").await.unwrap().unwrap().id;
+    let pending = site.db.email_status(id).await.unwrap().pending;
+    assert_eq!(pending.len(), 1);
+    let page = site
+        .post(
+            "/account/email",
+            Some(&kim),
+            &[
+                ("action", "stop_closure"),
+                ("csrf", &kim.csrf),
+                ("operation", &pending[0].id),
+            ],
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(!page.contains("Stop it"));
+    assert!(site.db.email_status(id).await.unwrap().pending.is_empty());
+    site.log_in("Kim").await;
+}
+
+#[tokio::test]
+async fn email_change_reset_after_reopening_and_removal() {
+    let (settings, stub) = hermod_server::email::Settings::for_test();
+    let site = start_with_email(settings.clone()).await;
+    let kim = site.log_in("Kim").await;
+    let address = "kim@example.org";
+    let page = site
+        .post(
+            "/account/email",
+            Some(&kim),
+            &[
+                ("csrf", &kim.csrf),
+                ("action", "change"),
+                ("email", address),
+            ],
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("Send again") && !page.contains(address) && !page.contains("<script"));
+    let digits = |count: usize| {
+        let stub = stub.clone();
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let mail = stub.messages().await;
+                    if mail.len() == count {
+                        return mail
+                            .last()
+                            .unwrap()
+                            .1
+                            .split_once("\r\n\r\n")
+                            .unwrap()
+                            .1
+                            .trim()
+                            .to_string();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let page = site
+        .post(
+            "/account/email",
+            Some(&kim),
+            &[
+                ("csrf", &kim.csrf),
+                ("action", "check"),
+                ("code", &digits(1).await),
+            ],
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("Verified on") && !page.contains(address));
+    // Reopen with the same key. Only the mailbox digest survived.
+    let site = serve_test_db(site.db.clone(), settings).await;
+    let form = site
+        .post(
+            "/reset",
+            None,
+            &[("username", "Kim"), ("email", address), ("action", "send")],
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(form.contains("If that address belongs") && !form.contains(address));
+    let reply = site
+        .post(
+            "/reset",
+            None,
+            &[
+                ("username", "Kim"),
+                ("code", &digits(2).await),
+                ("action", "check"),
+            ],
+        )
+        .await;
+    assert!(reply.headers().contains_key("content-security-policy"));
+    let page = reply.text().await.unwrap();
+    assert!(
+        page.contains("integrity=")
+            && page.contains("JavaScript")
+            && page.contains("Confirm password")
+    );
+    let (client, request) = hermod_opaque::register_start(PASSWORD).unwrap();
+    let (status, start) = site
+        .json(
+            "/reset/start",
+            None,
+            serde_json::json!({
+                "ticket":field(&page,"ticket"),"request":hermod_proto::to_b64(&request)
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let reply = hermod_proto::from_b64(start["response"].as_str().unwrap()).unwrap();
+    let record = hermod_proto::to_b64(&client.finish(PASSWORD, &reply).unwrap());
+    let done = site
+        .post(
+            "/reset",
+            None,
+            &[
+                ("action", "finish"),
+                ("signup_id", start["id"].as_str().unwrap()),
+                ("record", &record),
+            ],
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(done.contains("Unless stopped"));
+    let account = site.get("/account", Some(&kim)).await.1;
+    assert!(account.contains("Stop it") && account.contains("Approve it now"));
+    let removed = site
+        .post(
+            "/account/email",
+            Some(&kim),
+            &[("csrf", &kim.csrf), ("action", "remove")],
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(removed.contains("No email address") && !removed.contains("Stop it"));
 }

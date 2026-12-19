@@ -18,6 +18,7 @@ pub mod config;
 pub mod crash;
 pub mod db;
 mod dues;
+pub mod email;
 pub mod federation;
 mod guests;
 mod handoffs;
@@ -175,6 +176,7 @@ pub struct Config {
     /// What depends on the server's size. Its send queue sizes are the
     /// two budgets above.
     pub limits: config::LimitsSection,
+    pub email: email::Settings,
     /// The most history the server keeps ([`config::HistorySection`]).
     pub history: hermod_proto::Retention,
     /// Bytes all stored voice may take.
@@ -238,6 +240,7 @@ impl Default for Config {
             write_timeout: WRITE_TIMEOUT,
             session_check: SESSION_CHECK,
             limits: config::LimitsSection::default(),
+            email: email::Settings::default(),
             history: config::HistorySection::default().retention(),
             voice_total: config::HistorySection::default().voice_total_mb << 20,
             text_total: config::HistorySection::default().text_total_mb << 20,
@@ -326,6 +329,7 @@ impl Config {
 /// with it is in [`web_api`].
 #[derive(Clone)]
 pub struct AppState {
+    mail: Option<Arc<email::Mailer>>,
     hub: Arc<Mutex<Hub>>,
     rooms: Arc<Mutex<Rooms>>,
     db: Db,
@@ -435,6 +439,7 @@ impl AppState {
         };
         let key_log = Arc::new(keylog::KeyLog::open(&db, &config).await?);
         Ok(AppState {
+            mail: email::Mailer::open(&config.email)?,
             federation,
             key_log,
             settings: Arc::new(parking_lot::RwLock::new(settings)),
@@ -521,6 +526,17 @@ pub async fn serve_until(
         }
     });
 
+    let accounts = state.clone();
+    background.spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if accounts.email_tick().await.is_err() {
+                tracing::warn!("Account maintenance could not finish");
+            }
+        }
+    });
     let checker = state.clone();
     background.spawn(async move {
         let mut tick = tokio::time::interval(checker.config.session_check);
@@ -543,6 +559,9 @@ pub async fn serve_until(
         loop {
             tick.tick().await;
             sweeper_limits.tidy();
+            if let Some(mailer) = &sweeper_logins.mail {
+                mailer.tidy();
+            }
             sweeper_throttle.tidy();
             sweeper_db.commits.tidy();
             sweeper_logins.tidy_logins();
@@ -661,11 +680,10 @@ async fn check_sessions(state: &AppState) -> anyhow::Result<()> {
     ids.sort_unstable();
     ids.dedup();
     let tokens: Vec<i64> = sessions.iter().filter_map(|s| s.device).collect();
-    let accounts = {
+    let (accounts, live) = {
         let _publishing = state.account_changes.lock().await;
-        state.db.accounts_by_ids(&ids).await?
+        state.db.session_snapshot(&ids, &tokens).await?
     };
-    let live = state.db.live_tokens(&tokens).await?;
     let mut new_admins = false;
     {
         let mut hub = state.hub.lock();
@@ -802,25 +820,32 @@ async fn play_echo(
     // As it came: the gaps between frames are how long each plays.
     let start = tokio::time::Instant::now();
     let first = frames.first().map(|(_, _, at)| *at);
-    for (seq, payload, at) in frames {
+    let last = frames.len().saturating_sub(1);
+    for (index, (seq, payload, at)) in frames.into_iter().enumerate() {
         if let Some(first) = first {
             tokio::time::sleep_until(start + at.saturating_duration_since(first)).await;
         }
         if cancel.load(Ordering::SeqCst) {
             break;
         }
-        if tx
-            .send(Outbound::Binary(
-                AudioDown {
-                    stream,
-                    seq,
-                    payload,
-                }
-                .encode()
-                .into(),
-            ))
-            .is_err()
-        {
+        let bytes = AudioDown {
+            stream,
+            seq,
+            payload,
+        }
+        .encode()
+        .into();
+        if index == last {
+            let (sent, handoff) = tokio::sync::oneshot::channel();
+            if tx.send(Outbound::EchoLast(bytes, sent)).is_err() {
+                return;
+            }
+            // Wait here in this playback only. Room traffic and other
+            // stream messages keep moving on the connection writer.
+            if let Ok(at) = handoff.await {
+                tokio::time::sleep_until(at + hermod_proto::voice::TAIL_WAIT).await;
+            }
+        } else if tx.send(Outbound::Binary(bytes)).is_err() {
             return;
         }
     }
@@ -929,7 +954,7 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
             let msg = tokio::select! {
                 out = rx.recv() => match out {
                     Some(Outbound::Text(s)) => Message::Text(s.into()),
-                    Some(Outbound::Binary(b)) => Message::Binary(b),
+                    Some(Outbound::Binary(b) | Outbound::EchoLast(b, _)) => Message::Binary(b),
                     Some(Outbound::GoingAway) => {
                         going_away = true;
                         break;
@@ -1333,6 +1358,7 @@ fn app_may(msg: &ClientMessage) -> bool {
         | ClientMessage::LoginLink
         | ClientMessage::ChangePasswordStart { .. }
         | ClientMessage::ChangePasswordFinish { .. }
+        | ClientMessage::Email { .. }
         | ClientMessage::Security { .. }
         // Which reports the account made is the account's own.
         | ClientMessage::ReportWithdraw { .. }
@@ -2072,6 +2098,13 @@ async fn handle_inner(
                 Err(e) => send(error(&e.to_string())),
             }
         }
+        ClientMessage::Email { protocol, request } => {
+            if protocol != PROTOCOL_VERSION {
+                return Ok(send(error("Wrong protocol version.")));
+            }
+            let event = state.email_account(user_id, addr, request).await;
+            send(ServerMessage::Email { event });
+        }
         ClientMessage::Security { request } => {
             let Some(account) = db.account_by_id(user_id).await? else {
                 return Ok(send(error("This account no longer exists.")));
@@ -2212,6 +2245,15 @@ async fn login(
     let reject = |message: String| {
         let _ = tx.send(Outbound::Text(ServerMessage::Error { message }.to_json()));
     };
+    if let ClientMessage::Email { protocol, request } = first {
+        if protocol != PROTOCOL_VERSION || !request.before_login() {
+            reject("Log in first.".into());
+        } else {
+            let event = state.email_public(addr, request).await;
+            let _ = tx.send(Outbound::Text(ServerMessage::Email { event }.to_json()));
+        }
+        return None;
+    }
     let (protocol, key_device) = match &first {
         ClientMessage::LoginStart {
             protocol,
@@ -2272,12 +2314,16 @@ async fn login(
             ClientMessage::SignupStart {
                 username,
                 request,
+                email,
+                rules,
                 invite,
                 note,
                 device,
                 ..
             } => {
                 let asked = accounts::Signup {
+                    email: email.as_deref(),
+                    rules,
                     username: &username,
                     note: &note,
                     invite: invite.as_deref(),
@@ -2670,6 +2716,26 @@ async fn login(
                 }
             }
             Err(e) => tracing::error!("admin state: {e:#}"),
+        }
+    }
+    if first_party {
+        if let Ok(Some((rules, version))) = state.db.rules_notice(account.id).await {
+            state.hub.lock().send(
+                conn,
+                &ServerMessage::Email {
+                    event: hermod_proto::email::Event::Rules { rules, version },
+                },
+            );
+        }
+        if let Ok(status) = state.db.email_status(account.id).await {
+            for pending in status.pending {
+                state.hub.lock().send(
+                    conn,
+                    &ServerMessage::Email {
+                        event: hermod_proto::email::Event::Notice { pending },
+                    },
+                );
+            }
         }
     }
     Some(LoggedIn {

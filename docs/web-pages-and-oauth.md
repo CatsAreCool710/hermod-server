@@ -166,8 +166,8 @@ A web login lasts 12 hours, or until the person logs out of that browser.
 
 ## Scripts and security headers
 
-Only the three pages that take a password (**Log in**, **Sign up** and
-**Password and passkeys**) run a script: the site's own OPAQUE code,
+Only password pages (**Log in**, **Sign up**, **Password and passkeys**,
+**Set a new password** and **Delete your account**) run the site’s OPAQUE script,
 compiled from the protocol's Rust to WebAssembly, so the password is
 checked in the browser and never sent. Without JavaScript, those pages
 say so and offer the app instead: logging in with it, or on the sign-up
@@ -178,7 +178,7 @@ Every page is sent with:
 - A Content-Security-Policy that allows no scripts at all, no framing, no
   base URL, and forms only to this site:
   `default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`.
-- On the three password pages only, the same with `script-src 'self'
+- On password pages only, the same with `script-src 'self'
   'wasm-unsafe-eval'` and `connect-src 'self'` added, and the scripts
   checked by Subresource Integrity.
 - `Referrer-Policy: no-referrer`, since login links carry a token.
@@ -264,3 +264,11 @@ None of `read`, `talk` or `admin` reaches what is said: an app with such a
 token is not one of the person's devices, cannot be linked as one, and so
 cannot decrypt anything. Only `account` makes an app a device, and the
 approval page says so.
+
+## Verification and leaving a server
+
+On `/signup`, paste an invite into **Invite code**. Even a closed server accepts invites. The form ignores URL parameters. Agree to any rules and, if asked, verify your email on the code page. An invite skips approval only. Use **Send again** to request another code. When reset is enabled, **Forgot password** on `/login` leads to `/reset`. Only the final password form needs a script. On `/account`, verify or remove your address, stop a request, or approve a waiting password reset.
+
+**Delete your account** lists which channels will end, pass to a successor or stay with other Owners. Enter your account name, password and any second step. Logged-in devices can stop deletion during the shared reset wait. The server checks the review again at execution. A changed review cancels deletion. Completed deletion cannot be undone. App deletion still requires the device signature and prior ownership settlement.
+
+Staff can close an account from `/admin`. They see the verification date on the account page. Owners can change verification, reset, wait, address limit and server rules and send test mail. SMTP credentials stay on the host.

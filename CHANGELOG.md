@@ -4,6 +4,15 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Add optional email verification, delayed password reset and web account closure, server rules and invite entry on the web. Update apps and servers together for the revised version 1 sign-up messages.
+
+- Send the final room packet number immediately on release. Upgrade all servers and apps together. Only Echo playback keeps its own datagram delay.
+
+- Use the epoch checked for the floor grant when recording voice and verify the same group and device admission before storage.
+
+- Record activity once per key refresh interval and queue the next refresh atomically so a message during delivery still counts.
+
+
 - The nginx docs and sample site always pass `/.well-known/hermod` on to the server, and no longer offer serving a copy as a file: the document changes while the server runs.
 - Accept a device's lookup and restart key request when the device's clock is a little ahead of the server's. Restarts, recovery reads, private admission reviews and succession reads no longer stall silently because a device stamped the next second.
 - Keep pending contact checks quiet and identify a refusal to talk by its room and request, including across servers.

@@ -469,6 +469,8 @@ async fn hello_on(ws: &mut Ws, hello: Hello) -> ServerMessage {
         } => {
             let (client, request) = hermod_opaque::register_start(&password).unwrap();
             let start = ClientMessage::SignupStart {
+                email: None,
+                rules: None,
                 username,
                 request,
                 protocol: PROTOCOL_VERSION,
@@ -3088,6 +3090,72 @@ async fn profiles_are_kept_sealed_and_handed_out_with_the_directory() {
 // --- talk -------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_names_the_highest_relayed_packet_and_resets_on_every_grant() {
+    use hermod_proto::voice::TalkTail;
+    let server = start().await;
+    let ([mut kim, mut sam], key) = group::speakers(&server, ["Kim", "Sam"]).await.unwrap();
+    kim.open(&key).await;
+    sam.open(&key).await;
+    recv_room(&mut kim.ws).await;
+
+    for (packets, tail) in [
+        (vec![0, 4, 1], TalkTail::FinalSeq(4)),
+        (vec![], TalkTail::Empty),
+        (vec![0], TalkTail::FinalSeq(0)),
+    ] {
+        let stream = kim.talk_start(&key, b"sealed: kim").await;
+        assert!(
+            matches!(recv_room(&mut sam.ws).await, RoomEvent::TalkStarted {stream: id, ..} if id == stream)
+        );
+        for seq in packets {
+            let payload = vec![5; 20];
+            kim.ws
+                .inner
+                .send(Message::Binary(
+                    AudioUp {
+                        seq,
+                        payload: payload.clone(),
+                    }
+                    .encode()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                recv_audio(&mut sam.ws).await,
+                AudioDown {
+                    stream,
+                    seq,
+                    payload
+                }
+            );
+        }
+        kim.ws
+            .inner
+            .send(Message::Binary(
+                AudioUp {
+                    seq: 99,
+                    payload: vec![5; hermod_proto::MAX_AUDIO_PAYLOAD + 1],
+                }
+                .encode()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
+        assert_eq!(
+            recv_room(&mut sam.ws).await,
+            RoomEvent::TalkEnded {
+                room: key.id(),
+                stream,
+                tail,
+                reason: None,
+            }
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn talk_reaches_the_room_one_at_a_time() {
     let server = start().await;
     let mut ana = connect(&server.url, "Ana").await;
@@ -3147,6 +3215,7 @@ async fn talk_reaches_the_room_one_at_a_time() {
         RoomEvent::TalkEnded {
             room: key.id(),
             stream,
+            tail: hermod_proto::voice::TalkTail::FinalSeq(2),
             reason: None
         }
     );
@@ -3584,6 +3653,7 @@ async fn long_turns_are_cut_off() {
     let ended = RoomEvent::TalkEnded {
         room: key.id(),
         stream,
+        tail: hermod_proto::voice::TalkTail::Cut,
         reason: Some("talk time limit reached".into()),
     };
     // Both the talker and the listener are told.
@@ -3607,6 +3677,7 @@ async fn talker_disconnect_frees_the_floor() {
         RoomEvent::TalkEnded {
             room: key.id(),
             stream,
+            tail: hermod_proto::voice::TalkTail::Cut,
             reason: None
         }
     );
@@ -3674,13 +3745,14 @@ async fn stopping_tells_everyone_ends_turns_and_closes_as_going_away() {
 
     stop.send(()).unwrap();
 
-    // Kim's turn ends for Sam as if Kim had let go, then both hear the
+    // Kim's turn is cut for Sam, then both hear the
     // server is restarting, and are closed as going away.
     assert_eq!(
         recv_room(&mut sam.ws).await,
         RoomEvent::TalkEnded {
             room: key.id(),
             stream,
+            tail: hermod_proto::voice::TalkTail::Cut,
             reason: None
         }
     );

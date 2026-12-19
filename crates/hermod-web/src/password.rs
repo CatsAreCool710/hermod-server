@@ -235,6 +235,8 @@ pub(crate) async fn login_start(
 
 #[derive(Deserialize)]
 pub(crate) struct SignupStart {
+    email: Option<String>,
+    rules: Option<u64>,
     username: String,
     #[serde(default)]
     note: String,
@@ -259,6 +261,8 @@ pub(crate) async fn signup_start(
     };
     let addr = state.client_addr(peer, &headers);
     let signup = accounts::Signup {
+        email: asked.email.as_deref(),
+        rules: asked.rules,
         username: &asked.username,
         note: &asked.note,
         invite: Some(asked.invite.as_str()).filter(|c| !c.trim().is_empty()),

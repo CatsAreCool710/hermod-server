@@ -1483,6 +1483,10 @@ conversations your server hosts.
   A release can arrive on the WebSocket ahead of the last audio.
   The host waits for the reported frames to finish processing,
   up to 250 ms. Missing packets cannot hold the floor indefinitely.
+  The host then sends the final packet number immediately. Followers
+  and listeners still missing packets can finish the turn for up to
+  60 ms after release. This never holds the floor. A forced stop cuts
+  playback immediately.
 - **The voice link.** Audio between two servers never goes over the
   WebSocket. It goes over a QUIC connection beside it, to the UDP port
   in the other server's `[quic] bind`, so a lost packet costs the

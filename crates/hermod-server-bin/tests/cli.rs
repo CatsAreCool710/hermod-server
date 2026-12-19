@@ -170,7 +170,19 @@ fn admin_commands() {
     );
     assert!(fails(&config, &["channel", "members", "Hiking"]).contains("unrecognized"));
     assert!(fails(&config, &["channel", "reset-room", "nowhere"]).contains("unrecognized"));
-    assert!(fails(&config, &["user", "show", "Sam"]).contains("unrecognized"));
+    // The entire answer is the email status. It discloses no list,
+    // channel membership, address or other account details.
+    assert!(ok(&config, &["user", "show", "Sam"], None).trim() == "Email: none");
+    assert!(fails(&config, &["user", "show", "Sam", "--channels"]).contains("unexpected"));
+    assert!(fails(&config, &["user", "show", "Sam", "--contacts"]).contains("unexpected"));
+    assert!(fails(&config, &["user", "show", "Nobody"]).contains("No such account"));
+    assert!(fails(&config, &["signups", "email", "require"]).contains("not set up"));
+    ok(&config, &["signups", "email", "off"], None);
+    let rules = dir.path().join("rules.txt");
+    std::fs::write(&rules, "Be kind.").unwrap();
+    ok(&config, &["rules", "set", rules.to_str().unwrap()], None);
+    std::fs::write(&rules, "").unwrap();
+    ok(&config, &["rules", "set", rules.to_str().unwrap()], None);
 
     // The servers a public channel takes people from.
     assert!(fails(&config, &["channel", "servers", "Hiking"]).contains("No such public channel."));

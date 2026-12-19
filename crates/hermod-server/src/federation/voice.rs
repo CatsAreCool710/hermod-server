@@ -435,6 +435,7 @@ async fn serve(
         mut frames,
     } = dialed;
     let (big_tx, mut big_rx) = mpsc::channel::<Bytes>(BIG_QUEUE);
+    federation.reset_voice(hub);
     voice.set(conn.clone(), big_tx);
     // Closed however this ends, also when the task is stopped.
     let _closing = Closing {

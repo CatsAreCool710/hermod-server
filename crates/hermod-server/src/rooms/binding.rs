@@ -572,7 +572,7 @@ async fn dispatch(
                         live.permit = Some(next);
                     } else {
                         live.recording = None;
-                        rooms.talk_end(conn, Some(super::PAUSED));
+                        rooms.talk_end(conn, super::End::Cut(Some(super::PAUSED)));
                     }
                 }
             }

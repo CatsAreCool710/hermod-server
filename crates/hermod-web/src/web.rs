@@ -43,6 +43,9 @@ use crate::{passkeys, password, reports, security};
 
 pub(crate) use hermod_server::accounts::capitalize;
 
+#[path = "mail.rs"]
+mod mail;
+
 const COOKIE: &str = "__Host-hermod";
 
 pub(crate) fn routes() -> Router<AppState> {
@@ -54,6 +57,12 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/assets/password.js", get(password::page_script))
         .route("/signup", get(signup_page).post(signup))
         .route("/signup/start", post(password::signup_start))
+        .route("/signup/code", get(mail::resume).post(mail::signup_code))
+        .route("/reset", get(mail::reset_page).post(mail::reset))
+        .route("/reset/start", post(mail::reset_start))
+        .route("/account/email", post(mail::account_email))
+        .route("/account/delete", post(mail::delete))
+        .route("/admin/email", post(mail::admin_email))
         .route("/login", get(login_page).post(login))
         .route("/login/start", post(password::login_start))
         .route("/login/code", post(security::login_code))
@@ -479,7 +488,14 @@ struct SignupForm {
     record: String,
 }
 
-fn signup_form(state: &AppState, mode: SignupMode, name: &str, note: &str, f: Flash) -> Response {
+fn signup_form(
+    state: &AppState,
+    policy: &hermod_proto::email::Policy,
+    mode: SignupMode,
+    name: &str,
+    note: &str,
+    f: Flash,
+) -> Response {
     let domain = &state.config().domain;
     let title = if mode == SignupMode::Approval {
         "Ask for an account"
@@ -491,9 +507,10 @@ fn signup_form(state: &AppState, mode: SignupMode, name: &str, note: &str, f: Fl
         None,
         html! {
             (flash(&f))
+            @if policy.require {p {a href="/signup/code" {"Finish a sign-up with an email code"}}}
             @if mode == SignupMode::Closed {
                 p { "Sign-ups are closed. Ask an Admin of this server for an account or an invite." }
-            } @else {
+            }
                 (password::needs_script("Signing up here", html! { "Ask someone with the Hermod app for an invite, or sign up in the app." }))
                 (password::script_problem())
                 @if mode == SignupMode::Approval {
@@ -501,6 +518,17 @@ fn signup_form(state: &AppState, mode: SignupMode, name: &str, note: &str, f: Fl
                 }
                 form class="card" method="post" action="/signup" data-opaque="signup" {
                     input type="hidden" name="signup_id" value="";
+                    label for="invite" {"Invite code" @if mode!=SignupMode::Closed {" (optional)"}}
+                    input id="invite" name="invite" type="text" autocomplete="off" spellcheck="false" required[mode==SignupMode::Closed];
+                    @if policy.require {
+                        label for="email" {"Email address"}
+                        input id="email" name="email" autocomplete="email" type="email" required;
+                    }
+                    @if let Some(version)=policy.agreement(){
+                        h2 {"Server rules"}
+                        @for line in policy.rules.lines(){p {(line)}}
+                        label {input type="checkbox" name="rules" value=(version) required; " I agree to the server's rules"}
+                    }
                     input type="hidden" name="record" value="";
                     (field(&f, "username", "Username",
                         Some(html! { "Your address will be USERNAME@" (domain) ". Letters and digits of any language and the usual punctuation, with no spaces and no @." }),
@@ -512,11 +540,11 @@ fn signup_form(state: &AppState, mode: SignupMode, name: &str, note: &str, f: Fl
                     (field(&f, "password", "Password",
                         Some(html! { "At least 8 characters. Use a long phrase or a password manager. Your password never leaves this browser." }),
                         |described, invalid| html! {
-                            input type="password" id="password" name="password" required minlength="8" maxlength="256"
+                            input type="password" id="password" required minlength="8" maxlength="256"
                                 autocomplete="new-password" aria-describedby=[described] aria-invalid=[invalid];
                         }))
                     (field(&f, "confirm", "Confirm password", None, |described, invalid| html! {
-                        input type="password" id="confirm" name="confirm" required autocomplete="new-password"
+                        input type="password" id="confirm" required autocomplete="new-password"
                             aria-describedby=[described] aria-invalid=[invalid];
                     }))
                     @if mode == SignupMode::Approval {
@@ -533,14 +561,16 @@ fn signup_form(state: &AppState, mode: SignupMode, name: &str, note: &str, f: Fl
                 }
                 p { "Already have an account? " a href="/login" { "Log in" } "." }
                 (password::scripts())
-            }
         },
     ))
 }
 
 async fn signup_page(State(state): State<AppState>) -> Response {
     let mode = state.db().signup_mode().await.unwrap_or_default();
-    signup_form(&state, mode, "", "", Flash::None)
+    let Ok(policy) = state.email_policy().await else {
+        return forbidden();
+    };
+    signup_form(&state, &policy, mode, "", "", Flash::None)
 }
 
 async fn signup(
@@ -557,25 +587,30 @@ async fn signup(
         Ok(mode) => mode,
         Err(e) => return internal(e),
     };
-    let again = |f: Flash| signup_form(&state, mode, &form.username, &form.note, f);
-    if mode == SignupMode::Closed {
-        return signup_form(&state, mode, "", "", Flash::None);
-    }
+    let Ok(policy) = state.email_policy().await else {
+        return forbidden();
+    };
+    let again = |f: Flash| signup_form(&state, &policy, mode, &form.username, &form.note, f);
     let record = hermod_proto::from_b64(&form.record).filter(|r| !r.is_empty());
     let (Some(record), false) = (record, form.signup_id.is_empty()) else {
         return again(Flash::Problem(NEEDS_SCRIPT_SIGNUP.into()));
     };
-    let account = match accounts::signup_finish(&state, &addr, &form.signup_id, &record).await {
-        Ok(accounts::Signed::Active(account)) | Ok(accounts::Signed::Pending(account)) => account,
-        Err(accounts::SignupError::Internal(e)) => return internal(e),
-        Err(accounts::SignupError::Problem {
-            field: Some(accounts::SignupField::Username),
-            message,
-        }) => return again(Flash::Field("username", message)),
-        Err(e) => return again(Flash::Problem(capitalize(&e.to_string()))),
-    };
+    let (account, pending) =
+        match accounts::signup_finish(&state, &addr, &form.signup_id, &record).await {
+            Ok(accounts::Signed::Active(account)) => (account, false),
+            Ok(accounts::Signed::Pending(account)) => (account, true),
+            Ok(accounts::Signed::Verifying(account)) => {
+                return mail::code(&account.username, false, None);
+            }
+            Err(accounts::SignupError::Internal(e)) => return internal(e),
+            Err(accounts::SignupError::Problem {
+                field: Some(accounts::SignupField::Username),
+                message,
+            }) => return again(Flash::Field("username", message)),
+            Err(e) => return again(Flash::Problem(capitalize(&e.to_string()))),
+        };
     let address = format!("{}@{}", account.username, state.config().domain);
-    if mode == SignupMode::Approval {
+    if pending {
         page(
             "Request sent",
             None,
@@ -647,7 +682,7 @@ pub(crate) fn login_url(next: &str) -> String {
     format!("/login?{}", url.query().unwrap_or_default())
 }
 
-pub(crate) fn login_form(name: &str, next: &str, f: Flash) -> Response {
+pub(crate) fn login_form(reset: bool, name: &str, next: &str, f: Flash) -> Response {
     let app_login = if next.is_empty() {
         "/login/app".to_string()
     } else {
@@ -675,7 +710,7 @@ pub(crate) fn login_form(name: &str, next: &str, f: Flash) -> Response {
                         aria-describedby=[described] aria-invalid=[invalid];
                 }))
                 (field(&f, "password", "Password", None, |described, invalid| html! {
-                    input type="password" id="password" name="password" required autocomplete="current-password"
+                    input type="password" id="password" required autocomplete="current-password"
                         aria-describedby=[described] aria-invalid=[invalid];
                 }))
                 div class="actions" {
@@ -688,6 +723,7 @@ pub(crate) fn login_form(name: &str, next: &str, f: Flash) -> Response {
                 button type="button" id="passkey-login" data-next=(next) { "Log in with a passkey" }
             }
             p { "Is the app logged in as you on another device? " a href=(app_login) { "Log in with the app" } "." }
+            @if reset {p {a href="/reset" {"Forgot password"}}}
             p { "No account yet? " a href="/signup" { "Sign up" } "." }
             (password::scripts())
         },
@@ -704,7 +740,12 @@ async fn login_page(
         return Redirect::to(next).into_response();
     }
     let next = if next == "/account" { "" } else { next };
-    login_form("", next, Flash::None)
+    login_form(
+        state.email_policy().await.is_ok_and(|p| p.password_reset),
+        "",
+        next,
+        Flash::None,
+    )
 }
 
 async fn login(
@@ -718,7 +759,8 @@ async fn login(
         return forbidden();
     }
     let addr = state.client_addr(peer, &headers);
-    let again = |f: Flash| login_form(&form.username, &form.next, f);
+    let reset = state.email_policy().await.is_ok_and(|p| p.password_reset);
+    let again = |f: Flash| login_form(reset, &form.username, &form.next, f);
     let finalization = hermod_proto::from_b64(&form.finalization).filter(|f| !f.is_empty());
     let (Some(finalization), false) = (finalization, form.login_id.is_empty()) else {
         return again(Flash::Problem(NEEDS_SCRIPT.into()));
@@ -791,6 +833,14 @@ pub(crate) async fn account_page(state: &AppState, s: &TokenUse, f: Flash) -> Re
         Ok(d) => d,
         Err(e) => return internal(e),
     };
+    let mail = match mail::section(state, s).await {
+        Ok(m) => m,
+        Err(e) => return internal(e),
+    };
+    let rules = match state.db().rules_notice(s.account.id).await {
+        Ok(r) => r,
+        Err(e) => return internal(e),
+    };
     let security = match security::account_section(state, s, &f).await {
         Ok(section) => section,
         Err(e) => return internal(e),
@@ -801,6 +851,7 @@ pub(crate) async fn account_page(state: &AppState, s: &TokenUse, f: Flash) -> Re
         Some(s),
         html! {
             (flash(&f))
+            @if let Some((body,_))=rules{section class="card" {h2 {"Updated server rules"} @for line in body.lines(){p {(line)}}}}
             p class="lead" { "Your address is " strong { (address) } "." }
             @if s.account.is_admin() {
                 p { "You are an Admin of this server. " a href="/admin" { "Manage sign-ups and accounts" } "." }
@@ -844,6 +895,7 @@ pub(crate) async fn account_page(state: &AppState, s: &TokenUse, f: Flash) -> Re
             }
 
             (security)
+            (mail)
 
             section class="card" {
                 h2 { "Password" }
@@ -945,17 +997,17 @@ fn password_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                     input type="hidden" name="record" value="";
                     input type="text" name="username" value=(address) autocomplete="username" hidden;
                     (field(&f, "current", "Current password", None, |described, invalid| html! {
-                        input type="password" id="current" name="current" required autocomplete="current-password"
+                        input type="password" id="current" required autocomplete="current-password"
                             aria-describedby=[described] aria-invalid=[invalid];
                     }))
                     (field(&f, "new", "New password",
                         Some(html! { "At least 8 characters." }),
                         |described, invalid| html! {
-                            input type="password" id="new" name="new" required minlength="8" maxlength="256"
+                            input type="password" id="new" required minlength="8" maxlength="256"
                                 autocomplete="new-password" aria-describedby=[described] aria-invalid=[invalid];
                         }))
                     (field(&f, "confirm", "Confirm new password", None, |described, invalid| html! {
-                        input type="password" id="confirm" name="confirm" required autocomplete="new-password"
+                        input type="password" id="confirm" required autocomplete="new-password"
                             aria-describedby=[described] aria-invalid=[invalid];
                     }))
                     div class="actions" {
@@ -1311,6 +1363,10 @@ async fn admin_action(
 }
 
 async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
+    let policy = match state.email_policy().await {
+        Ok(p) => p,
+        Err(e) => return internal(e),
+    };
     let (mode, pending, accounts, bots, motd, channels) = match tokio::try_join!(
         state.db().signup_mode(),
         state.db().pending_signups(),
@@ -1344,6 +1400,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
         Some(s),
         html! {
             (flash(&f))
+            (mail::settings(s,&policy))
             p { "Admins decide who gets an account; Owners also choose who can sign up. Messages, voice, and everyone's contact and channel lists are end-to-end encrypted: the server, and so anyone running it, cannot hear or read them. Like other chat servers, it does see who is connected and who talks with whom. It also knows each public channel's name, every channel's rules and staff, and who is in a channel while they are connected." }
 
             section class="card" {
@@ -1405,7 +1462,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
                         li {
                             div class="what" {
                                 h3 { (p.name) }
-                                p class="muted small" { "Requested " (when(p.requested_at)) "." }
+                                p class="muted small" { "Requested " (when(p.requested_at)) "." @if p.verified_at.is_some() {" Email verified."} }
                                 @if !p.note.is_empty() {
                                     p { "They wrote: " }
                                     blockquote { (p.note) }

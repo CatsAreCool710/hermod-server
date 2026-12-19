@@ -69,6 +69,12 @@ enum Command {
     /// Sign-ups: whether they are allowed, and the requests waiting.
     #[command(subcommand)]
     Signups(SignupsCommand),
+    /// Check outbound mail.
+    #[command(subcommand)]
+    Email(EmailCommand),
+    /// Set the rules displayed when signing up.
+    #[command(subcommand)]
+    Rules(RulesCommand),
     /// Bots: accounts that asked for the bot label, and those that have
     /// it.
     #[command(subcommand)]
@@ -159,7 +165,24 @@ enum InviteCommand {
 }
 
 #[derive(Subcommand)]
+enum EmailCommand {
+    /// Send a code and show only the SMTP status.
+    Test { address: String },
+}
+
+#[derive(Subcommand)]
+enum RulesCommand {
+    /// Read the server rules from a UTF-8 file. An empty file clears them.
+    Set { file: PathBuf },
+}
+
+#[derive(Subcommand)]
 enum SignupsCommand {
+    /// Require verified addresses or turn off that requirement.
+    Email {
+        #[arg(value_enum)]
+        mode: Verification,
+    },
     /// Show the setting and the waiting requests.
     List,
     /// Nobody can sign up; Admins create accounts with `user add`, and
@@ -207,6 +230,8 @@ enum ConfigCommand {
 
 #[derive(Subcommand)]
 enum UserCommand {
+    /// Show an account's email verification date, if any.
+    Show { name: String },
     /// Create an account. Asks for the password, which never leaves this
     /// program: it is turned into an OPAQUE record here, with the server's
     /// key, and only the record is kept.
@@ -395,6 +420,12 @@ enum ChannelCommand {
     },
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Verification {
+    Require,
+    Off,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -415,9 +446,42 @@ async fn main() -> anyhow::Result<()> {
             let domain = FileConfig::load(&args.config)?.server.domain;
             channel_command(cmd, &open_db(&args.config).await?, &domain).await
         }
+        Command::Email(EmailCommand::Test { address }) => {
+            let settings = FileConfig::load(&args.config)?.email;
+            let mail =
+                hermod_server::email::Mailer::open(&settings)?.context("Email sending is off.")?;
+            let status = mail
+                .test(&address, "127.0.0.1")
+                .await
+                .map_err(anyhow::Error::msg)?;
+            say!("Test email sent. {status}.");
+            Ok(())
+        }
+        Command::Rules(RulesCommand::Set { file }) => {
+            let rules = std::fs::read_to_string(file).context("Could not read the rules file.")?;
+            let settings = FileConfig::load(&args.config)?.email;
+            let policy = open_db(&args.config)
+                .await?
+                .change_email_policy(
+                    &settings,
+                    None,
+                    hermod_proto::email::Change {
+                        rules: Some(rules),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            say!("Server rules version {}.", policy.version);
+            Ok(())
+        }
         Command::Signups(cmd) => {
             logging::init_for_commands();
-            signups_command(cmd, &open_db(&args.config).await?).await
+            signups_command(
+                cmd,
+                &open_db(&args.config).await?,
+                &FileConfig::load(&args.config)?.email,
+            )
+            .await
         }
         Command::Bots(cmd) => {
             logging::init_for_commands();
@@ -1339,6 +1403,15 @@ async fn user_command(
                 "{name} is no longer a Moderator. If they are an Admin or Owner, they stay one; if not, and the server is running, their app stops offering the Moderators' tools within 30 seconds."
             );
         }
+        UserCommand::Show { name } => {
+            let account = db.find_user(&name).await?.context("No such account.")?;
+            let status = db.email_status(account.id).await?;
+            if let Some(at) = status.verified_at {
+                say!("Email: verified on {}", hermod_server::clock::day(at));
+            } else {
+                say!("Email: none");
+            }
+        }
         UserCommand::List => {
             let users = db.list_users().await?;
             if users.is_empty() {
@@ -1573,7 +1646,11 @@ fn other_server(raw: &str, own: &str) -> anyhow::Result<String> {
     Ok(domain)
 }
 
-async fn signups_command(cmd: SignupsCommand, db: &Db) -> anyhow::Result<()> {
+async fn signups_command(
+    cmd: SignupsCommand,
+    db: &Db,
+    settings: &hermod_server::email::Settings,
+) -> anyhow::Result<()> {
     let set = |mode: SignupMode| async move {
         db.set_signup_mode(mode).await?;
         say!(
@@ -1583,6 +1660,22 @@ async fn signups_command(cmd: SignupsCommand, db: &Db) -> anyhow::Result<()> {
         anyhow::Ok(())
     };
     match cmd {
+        SignupsCommand::Email { mode } => {
+            let require = matches!(mode, Verification::Require);
+            db.change_email_policy(
+                settings,
+                None,
+                hermod_proto::email::Change {
+                    require: Some(require),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            say!(
+                "Email verification {}.",
+                if require { "required" } else { "off" }
+            );
+        }
         SignupsCommand::List => {
             say!(
                 "Sign-ups: {}.",
@@ -1593,6 +1686,9 @@ async fn signups_command(cmd: SignupsCommand, db: &Db) -> anyhow::Result<()> {
                 say!("No requests waiting.");
             }
             for p in pending {
+                if p.verified_at.is_some() {
+                    say!("{}: email verified.", p.name);
+                }
                 if p.note.is_empty() {
                     say!("{} is waiting.", p.name);
                 } else {

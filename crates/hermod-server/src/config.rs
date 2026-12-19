@@ -18,6 +18,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub database: DatabaseSection,
     #[serde(default)]
+    pub email: crate::email::Settings,
+    #[serde(default)]
     pub talk: TalkSection,
     #[serde(default)]
     pub push: PushSection,
@@ -954,6 +956,7 @@ impl FileConfig {
             Self::parse(&text).with_context(|| format!("in config file {}", path.display()))?;
         let base = path.parent().unwrap_or(Path::new("."));
         // Relative to the config file's folder.
+        config.email.place(base);
         let placed = |path: &Path| base.join(path);
         for path in [&mut config.quic.cert, &mut config.quic.key]
             .into_iter()
@@ -992,7 +995,16 @@ impl FileConfig {
     }
 
     pub fn parse(text: &str) -> anyhow::Result<Self> {
-        let mut config: FileConfig = toml::from_str(text)?;
+        let mut config: FileConfig = toml::from_str(text).map_err(|e| {
+            if text.contains("[email]") {
+                anyhow::anyhow!(
+                    "Invalid configuration. Check the section names, settings and types."
+                )
+            } else {
+                anyhow::Error::from(e)
+            }
+        })?;
+        config.email.validate()?;
         config.server.domain = hermod_proto::validate_domain(&config.server.domain)
             .map_err(|e| anyhow::anyhow!("server.domain: {e}"))?;
         if let Some(url) = &config.server.websocket_url
@@ -1098,6 +1110,7 @@ impl FileConfig {
             write_timeout: crate::WRITE_TIMEOUT,
             session_check: crate::SESSION_CHECK,
             limits: self.limits.clone(),
+            email: self.email.clone(),
             history: self.history.retention(),
             voice_total: self.history.voice_total_mb.saturating_mul(1 << 20),
             text_total: self.history.text_total_mb.saturating_mul(1 << 20),
@@ -1161,6 +1174,19 @@ trusted_proxies = ["127.0.0.1", "::1"]
 # sample config), "x-forwarded-for", or "forwarded" (RFC 7239). Most
 # other proxies send "x-forwarded-for". Only this one header is read.
 proxy_header = "x-real-ip"
+
+[email]
+enabled = false
+host = "smtp.example.org"
+port = 587
+tls = "starttls"
+username = "hermod@example.org"
+password_file = "smtp-password"
+key_file = "email-key"
+from = "Hermod <hermod@example.org>"
+accounts_per_address = 1
+password_reset = false
+wait_seconds = 3600
 
 [database]
 # SQLite file. A relative path is relative to this config file.

@@ -41,6 +41,12 @@ pub enum Outbound {
     /// Shared, not copied, between everyone it goes to: one talker's
     /// audio goes to the whole channel 50 times a second.
     Binary(bytes::Bytes),
+    /// Only the last Echo datagram needs a handoff time. Ordered
+    /// transports drop the sender and let playback end immediately.
+    EchoLast(
+        bytes::Bytes,
+        tokio::sync::oneshot::Sender<tokio::time::Instant>,
+    ),
     /// Close the connection after sending what is queued.
     Close,
     /// As `Close`, from a server that is stopping: the close says it is
@@ -56,7 +62,7 @@ impl Outbound {
     fn cost(&self) -> usize {
         match self {
             Outbound::Text(s) => s.len() + QUEUED_OVERHEAD,
-            Outbound::Binary(b) => b.len() + QUEUED_OVERHEAD,
+            Outbound::Binary(b) | Outbound::EchoLast(b, _) => b.len() + QUEUED_OVERHEAD,
             Outbound::Close | Outbound::GoingAway => 0,
         }
     }
