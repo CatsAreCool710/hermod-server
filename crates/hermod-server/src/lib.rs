@@ -9,10 +9,12 @@
 
 #![forbid(clippy::disallowed_methods)]
 
+pub mod about;
 pub mod accounts;
 pub mod actions;
 mod admin;
 mod auth;
+pub mod brand;
 pub mod clock;
 pub mod config;
 pub mod crash;
@@ -737,12 +739,24 @@ async fn well_known(State(state): State<AppState>, headers: HeaderMap) -> impl I
             format!("max-age={}", federation::DOCUMENT_MAX_AGE),
         )]
     });
-    let document = axum::Json(serde_json::json!({
+    let settings = state.settings();
+    let about = about::published(
+        &state.db,
+        &state.config,
+        settings.description.clone(),
+        web.as_deref(),
+    )
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!("the server information could not be read: {e:#}");
+        hermod_proto::about::About::default()
+    });
+    let mut document = serde_json::json!({
         "domain": state.config.domain,
         "websocket": websocket,
         "protocol": PROTOCOL_VERSION,
         "server": SERVER_NAME,
-        "name": state.settings().name,
+        "name": settings.name,
         "signups": state.db.signup_mode().await.unwrap_or_default(),
         "push_key": state.push.as_ref().map(|p| p.public_key().to_string()),
         "web": web,
@@ -754,8 +768,14 @@ async fn well_known(State(state): State<AppState>, headers: HeaderMap) -> impl I
         })),
         "oauth": web.as_ref().map(|base| format!("{base}/.well-known/oauth-authorization-server")),
         "federation": state.federation.as_ref().map(|f| f.info()),
-    }));
-    (cache, document)
+    });
+    // What the server says about itself, beside the fields above.
+    if let (Some(doc), Ok(serde_json::Value::Object(about))) =
+        (document.as_object_mut(), serde_json::to_value(about))
+    {
+        doc.extend(about);
+    }
+    (cache, axum::Json(document))
 }
 
 /// Where the web pages and the API are: the WebSocket's host, over HTTP(S).

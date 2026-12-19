@@ -3,6 +3,7 @@ mod output;
 
 mod federation;
 mod reports;
+mod setup;
 
 use std::io::{BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -30,8 +31,10 @@ const DEFAULT_CONFIG: &str = match option_env!("HERMOD_DEFAULT_CONFIG") {
 /// manage accounts, channels and the config file, and work whether or not
 /// the server is running.
 ///
-/// First time: `hermod-server config init --domain ptt.example.org`, then
-/// `hermod-server user add yourname`, then start it.
+/// First time: `sudo hermod-server setup`, which asks a question at a
+/// time and lists what is left to do. Or by hand:
+/// `hermod-server config init --domain ptt.example.org`, then
+/// `hermod-server user add yourname --owner`, then start it.
 #[derive(Parser)]
 #[command(name = "hermod-server", version = VERSION, long_version = BUILD_INFO, about)]
 struct Args {
@@ -57,9 +60,20 @@ enum Command {
     /// will do to the database.
     #[command(subcommand)]
     Server(ServerCommand),
+    /// A guided setup, first or again: the config file, how the server
+    /// presents itself, and the Owner account. Asks one question at a time;
+    /// Enter takes the default. Every question is a section of
+    /// docs/configuration.md. It runs no other command: it ends with what
+    /// is left to do, such as nginx and the firewall.
+    Setup(setup::SetupArgs),
     /// Create or check the config file.
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// How the web pages present the server: its logo. The name,
+    /// description and colors are set with `setup`, on /admin/server and in
+    /// the apps.
+    #[command(subcommand)]
+    Brand(BrandCommand),
     /// Manage accounts.
     #[command(subcommand)]
     User(UserCommand),
@@ -206,6 +220,22 @@ enum BotsCommand {
     Approve { name: String },
     /// Reject a request, or remove an account's bot label.
     Reject { name: String },
+}
+
+#[derive(Subcommand)]
+enum BrandCommand {
+    /// Set the logo on the web pages, beside the server's name and as
+    /// their icon: a PNG or WebP file of at most 256 KB and 512 by 512
+    /// pixels. It is re-encoded, so only its pixels are kept. Never shown
+    /// in the apps.
+    Logo {
+        /// The image file.
+        #[arg(required_unless_present = "remove")]
+        file: Option<PathBuf>,
+        /// Take the logo away.
+        #[arg(long, conflicts_with = "file")]
+        remove: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -435,7 +465,35 @@ async fn main() -> anyhow::Result<()> {
             logging::init_for_commands();
             server_command(cmd, &args.config).await
         }
+        Command::Setup(setup) => {
+            logging::init_for_commands();
+            setup::run(setup, &args.config).await
+        }
         Command::Config(cmd) => config_command(cmd, &args.config).await,
+        Command::Brand(BrandCommand::Logo { file, remove }) => {
+            logging::init_for_commands();
+            let db = open_db(&args.config).await?;
+            if remove {
+                if db.remove_brand_logo().await? {
+                    say!("Removed the logo.");
+                } else {
+                    say!("There was no logo.");
+                }
+                return Ok(());
+            }
+            let file = file.expect("clap requires a file without --remove");
+            let bytes =
+                std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+            match hermod_server::brand::set_logo(&db, &bytes).await? {
+                Ok(logo) => say!(
+                    "Set the logo: {}, {} KB as re-encoded. The pages show it at once.",
+                    logo.mime,
+                    logo.bytes.len().div_ceil(1024)
+                ),
+                Err(problem) => bail!("{problem}"),
+            }
+            Ok(())
+        }
         Command::User(cmd) => {
             logging::init_for_commands();
             let domain = FileConfig::load(&args.config)?.server.domain;
@@ -1016,6 +1074,17 @@ async fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
             } else {
                 say!("Federation: off");
             }
+            match brand_state(&c).await {
+                Ok(Some(lines)) => {
+                    for line in lines {
+                        say!("{line}");
+                    }
+                }
+                Ok(None) => say!(
+                    "Name, description, colors and logo: none yet; set them with hermod-server setup or on /admin/server."
+                ),
+                Err(e) => say!("Name and branding: could not check ({e:#})"),
+            }
             say!("Talk time limit: {} seconds", c.talk.max_seconds);
             say!("Highest voice quality: {}", c.talk.quality);
             say!("Log level: {}", c.logging.level);
@@ -1026,6 +1095,46 @@ async fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// How the server presents itself, from the database, if it exists:
+/// read without changing it.
+async fn brand_state(c: &FileConfig) -> anyhow::Result<Option<Vec<String>>> {
+    if !c.database.path.exists() {
+        return Ok(None);
+    }
+    let db = Db::open_read_only(&c.database.path).await?;
+    let s = hermod_server::settings::load(&db, &c.runtime()).await?;
+    let info = hermod_server::about::load(&db).await?;
+    let or_none = |v: &Option<String>| v.clone().unwrap_or_else(|| "none".into());
+    let yes = |v: bool| if v { "yes" } else { "no" };
+    Ok(Some(vec![
+        format!("Name: {}", or_none(&s.name)),
+        format!("Description: {}", or_none(&s.description)),
+        format!(
+            "Accent colors: light {}, dark {}",
+            or_none(&s.accent),
+            or_none(&s.accent_dark)
+        ),
+        format!(
+            "Logo: {}",
+            if db.brand_logo_changed().await?.is_some() {
+                "set"
+            } else {
+                "none"
+            }
+        ),
+        format!(
+            "Contact: email {}, account {}",
+            or_none(&info.contact_email),
+            or_none(&info.contact_account)
+        ),
+        format!(
+            "Published: blocked servers {}, account numbers {}",
+            yes(info.publish_blocked),
+            yes(info.publish_numbers)
+        ),
+    ]))
 }
 
 /// The fingerprint of the server's OPAQUE key, if the database exists and
@@ -1092,27 +1201,26 @@ async fn user_command(
             password_stdin,
         } => {
             let password = read_new_password(password_stdin)?;
-            let account = db
-                .create_account(
-                    &name,
-                    password.expose_secret(),
-                    NewAccount::Active {
-                        admin: admin || owner,
-                    },
-                    // How the operator starts new accounts.
-                    FileConfig::load(config)?.federation.new_accounts == config::NewAccounts::Local,
-                )
-                .await
-                .map_err(auth_error)?;
-            if owner {
-                db.set_owner(&account.username, true).await?;
-            }
-            if moderator {
-                db.set_moderator(&account.username, true).await?;
-            }
+            let role = if owner {
+                NewRole::Owner
+            } else if admin {
+                NewRole::Admin
+            } else if moderator {
+                NewRole::Moderator
+            } else {
+                NewRole::Member
+            };
+            let username = add_account(
+                db,
+                &name,
+                &password,
+                role,
+                &FileConfig::load(config)?.runtime(),
+            )
+            .await?;
             say!(
                 "Created {}{}.",
-                account.username,
+                username,
                 if owner {
                     ", the server's Owner"
                 } else if admin {
@@ -1752,6 +1860,46 @@ async fn bots_command(cmd: BotsCommand, db: &Db) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The role a new account starts with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NewRole {
+    Member,
+    Moderator,
+    Admin,
+    Owner,
+}
+
+/// Makes an account, as `user add` and `setup` do: the password becomes
+/// an OPAQUE record here, with the server's key, and only the record is
+/// kept. The account's name as stored.
+async fn add_account(
+    db: &Db,
+    name: &str,
+    password: &SecretString,
+    role: NewRole,
+    config: &hermod_server::Config,
+) -> anyhow::Result<String> {
+    let account = db
+        .create_account(
+            name,
+            password.expose_secret(),
+            NewAccount::Active {
+                admin: matches!(role, NewRole::Admin | NewRole::Owner),
+            },
+            // How the operator starts new accounts.
+            config.federation.new_accounts == config::NewAccounts::Local,
+        )
+        .await
+        .map_err(auth_error)?;
+    if role == NewRole::Owner {
+        db.set_owner(&account.username, true).await?;
+    }
+    if role == NewRole::Moderator {
+        db.set_moderator(&account.username, true).await?;
+    }
+    Ok(account.username)
 }
 
 fn auth_error(e: AuthError) -> anyhow::Error {

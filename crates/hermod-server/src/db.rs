@@ -20,6 +20,7 @@ use sqlx::sqlite::{
 
 pub use hermod_opaque::{MAX_PASSWORD_CHARS, MIN_PASSWORD_CHARS};
 
+mod about;
 mod accounts;
 mod across;
 mod actions;
@@ -3578,6 +3579,7 @@ mod tests {
             (59, "89aff65862a6bc54"),
             (60, "250c7d3e7a92f9cb"),
             (61, "f4e7df536eb21728"),
+            (62, "932694fb664cf5fa"),
         ];
         let found = MIGRATOR
             .iter()

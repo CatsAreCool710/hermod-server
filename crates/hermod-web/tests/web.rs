@@ -581,8 +581,9 @@ async fn pages_share_a_layout_and_point_to_field_errors() {
     let page = res.text().await.unwrap();
     assert!(page.contains("Page not found"), "{page}");
     assert!(page.contains("href=\"/style.css?v="), "{page}");
+    // With no name set, the server is named by its domain, once.
     assert!(
-        page.contains("<span class=\"domain\">example.org</span>"),
+        page.contains("<a class=\"name\" href=\"/\">example.org</a>"),
         "{page}"
     );
     assert!(page.contains("href=\"#main\""), "{page}");
@@ -1694,4 +1695,242 @@ async fn email_change_reset_after_reopening_and_removal() {
         .await
         .unwrap();
     assert!(removed.contains("No email address") && !removed.contains("Stop it"));
+}
+
+/// "Powered by Hermod" is on every page, error pages and staff pages
+/// included, and the Owners cannot take it away.
+#[tokio::test]
+async fn every_page_says_it_is_powered_by_hermod() {
+    let site = start().await;
+    let owner = site.log_in("Rae").await;
+    let footer =
+        "Powered by <a href=\"https://github.com/CatsAreCool710/hermod-server\">Hermod</a>";
+    for path in [
+        "/",
+        "/login",
+        "/signup",
+        "/about",
+        "/about/privacy",
+        "/about/terms",
+        "/no-such-page",
+    ] {
+        let (_, body) = site.get(path, None).await;
+        assert!(body.contains(footer), "{path} has no footer: {body}");
+    }
+    for path in ["/account", "/admin", "/admin/server", "/admin/reports"] {
+        let (status, body) = site.get(path, Some(&owner)).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(body.contains(footer), "{path} has no footer");
+    }
+    // A name, description and colors change nothing of it.
+    let res = site
+        .post(
+            "/admin/server",
+            Some(&owner),
+            &[
+                ("csrf", &owner.csrf),
+                ("action", "brand"),
+                ("name", "Example Talk"),
+                ("description", "Talk with friends."),
+                ("accent", ""),
+                ("accent_dark", ""),
+            ],
+        )
+        .await;
+    assert!(res.text().await.unwrap().contains(footer));
+}
+
+/// The name is used across the pages, and the description is under the
+/// welcome; colors without enough contrast are refused.
+#[tokio::test]
+async fn owners_brand_the_pages_and_low_contrast_is_refused() {
+    let site = start().await;
+    let (_, home) = site.get("/", None).await;
+    assert!(home.contains("<h1>Welcome to example.org</h1>"), "{home}");
+
+    let kim = site.log_in("Kim").await;
+    let res = site
+        .post(
+            "/admin/server",
+            Some(&kim),
+            &[("csrf", &kim.csrf), ("action", "brand"), ("name", "Mine")],
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    let owner = site.log_in("Rae").await;
+    let brand = |accent: &'static str, dark: &'static str| {
+        [
+            ("action", "brand"),
+            ("name", "Example Talk"),
+            ("description", "A server for the Kim family and friends."),
+            ("accent", accent),
+            ("accent_dark", dark),
+        ]
+    };
+    let send = |form: [(&'static str, &'static str); 5]| {
+        let mut all = vec![("csrf", owner.csrf.as_str())];
+        all.extend(form);
+        let site = &site;
+        let owner = &owner;
+        async move {
+            site.post("/admin/server", Some(owner), &all)
+                .await
+                .text()
+                .await
+                .unwrap()
+        }
+    };
+    let page = send(brand("#8db4ff", "")).await;
+    assert!(page.contains("the light background"), "{page}");
+    let page = send(brand("#1d4ed8", "#1d4ed8")).await;
+    assert!(page.contains("the dark background"), "{page}");
+    assert_eq!(site.db.setting("accent").await.unwrap(), None);
+
+    let page = send(brand("rgb(29 78 216)", "#8db4ff")).await;
+    assert!(page.contains("role=\"status\""), "{page}");
+    let (_, home) = site.get("/", None).await;
+    assert!(home.contains("<h1>Welcome to Example Talk</h1>"), "{home}");
+    assert!(
+        home.contains("<title>Home - Example Talk</title>"),
+        "{home}"
+    );
+    assert!(home.contains("A server for the Kim family and friends."));
+    let (_, login) = site.get("/login", None).await;
+    assert!(login.contains(" - Example Talk</title>"), "{login}");
+    assert!(
+        login.contains("href=\"/brand.css?v=1d4ed88db4ff\""),
+        "{login}"
+    );
+    let (_, css) = site.get("/brand.css", None).await;
+    assert!(css.contains("--accent: #1d4ed8;"), "{css}");
+    assert!(css.contains("prefers-color-scheme: dark") && css.contains("#8db4ff"));
+}
+
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let image = image::RgbaImage::from_pixel(width, height, image::Rgba([29, 78, 216, 255]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+impl Site {
+    async fn discovery(&self) -> serde_json::Value {
+        let (_, text) = self.get("/.well-known/hermod", None).await;
+        serde_json::from_str(&text).unwrap()
+    }
+
+    async fn upload_logo(&self, who: &Browser, file: Vec<u8>, name: &'static str) -> String {
+        let form = reqwest::multipart::Form::new()
+            .text("csrf", who.csrf.clone())
+            .part(
+                "logo",
+                reqwest::multipart::Part::bytes(file).file_name(name),
+            );
+        self.http
+            .post(format!("{}/admin/server/logo", self.base))
+            .header("cookie", &who.cookie)
+            .multipart(form)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    }
+}
+
+/// A logo is a PNG or WebP of a limited size, re-encoded and served by
+/// the server, with the name as its text and as the pages' icon.
+#[tokio::test]
+async fn a_logo_is_checked_and_served_by_the_server() {
+    let site = start().await;
+    let owner = site.log_in("Rae").await;
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#;
+    let page = site.upload_logo(&owner, svg.to_vec(), "logo.svg").await;
+    assert!(page.contains("must be a PNG or WebP image"), "{page}");
+    let page = site.upload_logo(&owner, png(600, 20), "wide.png").await;
+    assert!(page.contains("600 by 20 pixels"), "{page}");
+    let mut big = png(8, 8);
+    big.resize(300 * 1024, 0);
+    let page = site.upload_logo(&owner, big, "big.png").await;
+    assert!(page.contains("at most 256 KB"), "{page}");
+    let (status, _) = site.get("/logo", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let page = site.upload_logo(&owner, png(64, 64), "logo.png").await;
+    assert!(page.contains("Saved the logo."), "{page}");
+    let res = site
+        .http
+        .get(format!("{}/logo", site.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.headers()["content-type"], "image/png");
+    let served = res.bytes().await.unwrap();
+    assert_eq!(image::load_from_memory(&served).unwrap().width(), 64);
+    let (_, home) = site.get("/", None).await;
+    assert!(home.contains("alt=\"example.org\""), "{home}");
+    assert!(
+        home.contains("<link rel=\"icon\" href=\"/logo?v="),
+        "{home}"
+    );
+    // Still nothing from anywhere else.
+    assert!(!home.contains("http://") && !home.contains("src=\"https://"));
+}
+
+/// The blocked list and the numbers are published only when the Owners
+/// turn them on; the rest shows on /about and in the discovery document.
+#[tokio::test]
+async fn server_information_is_shown_and_the_optional_parts_are_off_by_default() {
+    let site = start().await;
+    let (_, about) = site.get("/about", None).await;
+    assert!(!about.contains("Blocked servers"), "{about}");
+    assert!(!about.contains("active in the last 30 days"), "{about}");
+    assert!(about.contains("report it from the app"), "{about}");
+    let doc = site.discovery().await;
+    assert!(
+        doc.get("blocked").is_none() && doc.get("numbers").is_none(),
+        "{doc}"
+    );
+    assert!(doc.get("contact").is_none(), "{doc}");
+
+    let owner = site.log_in("Rae").await;
+    let res = site
+        .post(
+            "/admin/server",
+            Some(&owner),
+            &[
+                ("csrf", &owner.csrf),
+                ("action", "info"),
+                ("languages", "English, de"),
+                ("location", "Run from Germany"),
+                ("contact_email", "staff@example.org"),
+                ("contact_account", "Rae"),
+                ("terms", "Be kind."),
+                ("privacy_policy", ""),
+                ("publish_numbers", "on"),
+            ],
+        )
+        .await;
+    let page = res.text().await.unwrap();
+    assert!(page.contains("Saved the server information."), "{page}");
+    let doc = site.discovery().await;
+    let about: hermod_proto::about::About = serde_json::from_value(doc.clone()).unwrap();
+    assert_eq!(about.languages, vec!["en", "de"]);
+    assert_eq!(about.location.as_deref(), Some("Run from Germany"));
+    assert_eq!(about.contact.account.as_deref(), Some("Rae@example.org"));
+    assert_eq!(about.numbers.unwrap().accounts, 2);
+    assert_eq!(about.blocked, None);
+    assert!(about.pages.terms.unwrap().ends_with("/about/terms"));
+    assert_eq!(about.pages.privacy_policy, None);
+    let (_, page) = site.get("/about", None).await;
+    assert!(page.contains("English, German"), "{page}");
+    assert!(page.contains("2 accounts"), "{page}");
+    let (_, terms) = site.get("/about/terms", None).await;
+    assert!(terms.contains("Be kind."));
+    let (status, _) = site.get("/about/privacy-policy", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, sees) = site.get("/about/privacy", None).await;
+    assert!(sees.contains("Federation is off"), "{sees}");
 }

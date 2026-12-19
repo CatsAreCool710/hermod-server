@@ -33,6 +33,15 @@ rpassword = "7.5.5"
 # and never shown by Debug.
 secrecy = "0.10.3"
 zeroize = "1.8.1"
+# `setup`: line-at-a-time prompts (Input, Confirm; never its arrow-key
+# Select), the before-and-after of the config file, and editing it with
+# its comments kept. Its answers file is TOML.
+dialoguer = { version = "0.12.1", default-features = false }
+similar = "3.3.0"
+toml_edit = "0.25.22"
+toml = "1.2.3"
+serde = { version = "1.0.230", features = ["derive"] }
+url = "2.5.9"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["io-util", "process", "time"] }
@@ -40,7 +49,7 @@ hermod-e2ee = { path = "../../protocol/crates/hermod-e2ee" }
 tempfile = "3.27.0"
 
 [target."cfg(unix)".dependencies]
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process", "fs"] }
 
 # Type=notify and the watchdog under systemd; nothing elsewhere.
 [target.'cfg(target_os = "linux")'.dependencies]

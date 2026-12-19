@@ -183,6 +183,10 @@ the server's own user, `sudo -u hermod hermod-server ...`; see
 - `server restart --in WAIT [--reason TEXT]`, `server restart --cancel`
   and `server restart`: schedule a restart, cancel it, or say what is
   scheduled. See [restarting with a warning](#restarting-with-a-warning).
+- `setup [--answers FILE] [--dry-run]`: a guided setup, first or again.
+  Run it as root. See [Setup](install.md#setup).
+- `brand logo FILE` and `brand logo --remove`: the web pages' logo. See
+  [how the server presents itself](configuration.md#how-the-server-presents-itself).
 - `config init --domain DOMAIN [--force] [--federation]` and
   `config check`: write and check the config file. See
   [Configuration](configuration.md#making-and-checking-it).
@@ -209,7 +213,7 @@ the server's own user, `sudo -u hermod hermod-server ...`; see
 - `channel servers NAME`, `channel allow-server NAME DOMAIN`,
   `channel remove-server NAME DOMAIN` and `channel any-server NAME`:
   see [which servers a channel takes people from](#which-servers-a-channel-takes-people-from).
-- `federation list`, `federation block DOMAIN`, `federation allow DOMAIN`,
+- `federation list`, `federation block DOMAIN [--reason TEXT]`, `federation allow DOMAIN`,
   `federation unblock DOMAIN`, `federation block-account ADDRESS`,
   `federation unblock-account ADDRESS`, `federation forget DOMAIN`,
   `federation rotate-key`, `federation revoke-key ID` and

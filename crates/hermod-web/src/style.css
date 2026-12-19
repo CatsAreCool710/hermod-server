@@ -125,6 +125,38 @@ a:hover { color: var(--accent-hover); text-decoration-thickness: 2px; }
   letter-spacing: .01em;
 }
 .brand .domain { color: var(--header-muted); }
+.brand a.name {
+  color: var(--header-text);
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+}
+.brand a.name:hover { text-decoration: underline; }
+.brand .logo, .about-logo {
+  display: block;
+  object-fit: contain;
+  border-radius: .25rem;
+}
+.about-logo { width: 6rem; height: 6rem; margin: 0 0 1rem; }
+
+/* --- footer, on every page --- */
+
+.site-footer {
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 0 1.25rem 2rem;
+  color: var(--muted);
+  font-size: .9rem;
+}
+.site-footer a { color: var(--muted); }
+
+/* --- about pages --- */
+
+dl.facts { margin: 0 0 1rem; }
+dl.facts dt { font-weight: 600; margin-top: .75rem; }
+dl.facts dd { margin: .15rem 0 0; }
+.policy { white-space: pre-wrap; }
 .site-header nav ul {
   list-style: none;
   margin: 0;

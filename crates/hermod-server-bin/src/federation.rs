@@ -30,6 +30,11 @@ pub enum FederationCommand {
     Block {
         /// The server's domain, such as example.net.
         domain: String,
+        /// Why, in one line: shown with the list of blocked servers when
+        /// the Owners publish it (/admin/server). Kept for this server
+        /// alone otherwise.
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Talk to a server when `federation.mode` is "allowlist". Takes
     /// effect within seconds, without a restart.
@@ -202,9 +207,14 @@ pub async fn command(
     };
     match cmd {
         FederationCommand::List => list(db, section, config_path).await?,
-        FederationCommand::Block { domain } => {
+        FederationCommand::Block { domain, reason } => {
             let domain = domain_of(&domain)?;
+            let reason = match reason {
+                Some(r) => hermod_proto::about::block_reason(&r).map_err(anyhow::Error::msg)?,
+                None => None,
+            };
             db.set_federation_policy(&domain, true).await?;
+            db.set_block_reason(&domain, reason.as_deref()).await?;
             say!(
                 "Blocked {domain}. Its requests are refused and none are sent to it. A running server follows within seconds."
             );

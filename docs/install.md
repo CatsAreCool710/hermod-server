@@ -4,9 +4,123 @@ The server is one program, `hermod-server`. It is made for Linux with
 systemd, and runs there as a service under its own user, behind nginx.
 Linux is the only system it is made and tested for.
 
-However you install it, you then need nginx in front for TLS (see
-[TLS and the reverse proxy](tls-and-nginx.md)) and an account for
-yourself as the server's Owner (see [Accounts and staff](accounts.md)).
+However you install it, you then run `sudo hermod-server setup`
+([below](#setup)), which writes the config, makes your Owner account and
+lists what is left: starting the service, nginx in front for TLS (see
+[TLS and the reverse proxy](tls-and-nginx.md)) and the firewall. The
+[by-hand steps](#by-hand) do the same without it.
+
+## Setup
+
+```sh
+sudo hermod-server setup
+```
+
+Setup asks one question at a time, on plain lines: no menus moved with
+arrow keys, no screen redraws, and nothing told by color alone. Each
+question shows its default in brackets, and Enter takes it. Choices are
+numbered: type the number. For an optional answer, Enter keeps what is
+there and `-` takes it away. Every question has a section in
+[Configuration](configuration.md).
+
+Setup changes only Hermod's own things: the config file, the server's
+settings in the database, and, on a first setup, the Owner account. It
+never writes an nginx site, runs certbot, starts or enables the service,
+or changes the firewall: it ends with those as commands for you to run.
+
+Run it again whenever you like: it loads the current config file and the
+database's settings as its defaults, so running setup again is how you
+change them.
+
+The steps:
+
+1. **Checks.** Whether it runs as root, whether the config file exists
+   (then its values are the defaults), and whether the database's folder
+   exists.
+2. **Domain**, the part after @ in people's addresses. Setup looks the
+   name up and says which addresses it points at.
+3. **Where apps connect.** The WebSocket address, if not on the domain
+   itself, such as `wss://hermod.example.org/ws`; whether to take QUIC;
+   and the certificate and key files QUIC uses, or none, so the server
+   makes its own. The WebSocket and web pages always sit behind nginx,
+   which does their TLS.
+4. **Web pages**: on or off.
+5. **Sign-ups**: 1, Admins only; 2, anyone, once an Admin approves; or
+   3, anyone.
+6. **Federation**: on or off.
+7. **Email**: comes with email verification.
+8. **Database**: the file, and whether to copy it before an update.
+9. **How the server presents itself**: its name, description, accent
+   colors, languages, location, and an optional contact. See
+   [how the server presents itself](configuration.md#how-the-server-presents-itself).
+10. **Review.** Every answer, one per line, then what changes in the
+    config file, line by line, as a unified diff. "Write these changes?"
+    Nothing is written before a yes. The old file is copied to
+    `hermod.toml.bak-DATE` first, comments and order are kept, and
+    `config check` runs on the result.
+11. **The Owner account**, on a first setup: its name, then its password
+    twice at hidden prompts, as `user add --owner` asks. Skipped, with
+    "The server has an Owner already", when there is one.
+12. **What is left**: the commands to start the service, set up nginx and
+    the certificate from the sample site, and open UDP port 7373.
+
+Setup runs as root, to write `/etc/hermod`. A new config file gets the
+group of its folder and mode 0640, and the database files the owner of
+theirs, as the packages set them.
+
+### Answers from a file
+
+```sh
+sudo hermod-server setup --answers answers.toml
+```
+
+answers every question from a TOML file, for automated installs. What it
+leaves out keeps what is there now. Passwords come from a file or the
+environment, never the command line, and a `password` key is refused:
+
+```toml
+domain = "example.org"
+websocket_url = "wss://hermod.example.org/ws"   # "" for none
+web = true
+signups = "approval"                            # "closed", "approval" or "open"
+federation = false
+
+[quic]
+enabled = true
+cert = "/etc/hermod/tls/fullchain.pem"           # "" for none
+key = "/etc/hermod/tls/privkey.pem"
+
+[database]
+path = "/var/lib/hermod/hermod.db"
+backup_before_migrate = true
+
+[about]
+name = "Example Talk"
+description = "A server for the Kim family and friends."
+accent = "#1d4ed8"
+accent_dark = "#8db4ff"
+languages = ["English", "de"]
+location = "Run from Germany"
+contact_email = "staff@example.org"
+contact_account = "kim"
+
+[owner]
+name = "kim"
+password_file = "/root/kim-password"            # its first line
+# password_env = "HERMOD_OWNER_PASSWORD"
+```
+
+`[owner]` is needed on a first setup, and ignored when the server has an
+Owner. An unknown key is an error, so a typo is caught.
+
+### A dry run
+
+```sh
+sudo hermod-server setup --dry-run
+```
+
+asks the questions, or reads `--answers`, shows the review and what would
+change, and writes nothing: "Dry run: nothing was written."
 
 ## What you need
 
@@ -120,8 +234,9 @@ the domain people are addressed under. The script:
 4. Writes `/etc/hermod/hermod.toml` for your domain, with the database
    at `/var/lib/hermod/hermod.db`. If that file exists, it says
    "Keeping the existing /etc/hermod/hermod.toml." and leaves it.
-5. Reloads systemd and prints the next steps: add an account, start the
-   service, put nginx in front and open UDP port 7373.
+5. Reloads systemd. Run in a terminal, it then runs
+   `sudo hermod-server setup`; otherwise it says "Next, run: sudo
+   hermod-server setup".
 
 `scripts/package-linux.sh` makes a release archive,
 `dist/hermod-server-VERSION-linux-ARCH.tar.gz`, with a `.sha256` file
@@ -135,7 +250,8 @@ building one.
 
 ## By hand
 
-The same steps are at the top of `packaging/systemd/hermod.service`:
+Without setup, the same steps are at the top of
+`packaging/systemd/hermod.service`:
 
 ```sh
 cargo build --release -p hermod-server-bin

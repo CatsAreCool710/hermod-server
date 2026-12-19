@@ -6,6 +6,7 @@
 //! on the server's library and uses only what its
 //! [`hermod_server::web_api`] module offers.
 
+mod about;
 mod oauth;
 mod passkeys;
 mod password;
@@ -20,6 +21,7 @@ use tokio::net::TcpListener;
 /// The pages' routes, for [`WebPages::routes`].
 pub fn routes(state: &AppState) -> Router<AppState> {
     web::routes()
+        .merge(about::routes())
         .merge(oauth::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

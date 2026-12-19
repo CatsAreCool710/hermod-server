@@ -1611,3 +1611,183 @@ fn two_servers_pair_from_the_command_line() {
         assert!(!record.contains(secret) && !theirs.contains(secret));
     }
 }
+
+/// The answers for a first setup, with the Owner's password in a file.
+fn setup_answers(dir: &Path, extra: &str) -> std::path::PathBuf {
+    let password = dir.join("owner-password");
+    std::fs::write(&password, "correct horse battery\n").unwrap();
+    let answers = dir.join("answers.toml");
+    std::fs::write(
+        &answers,
+        format!(
+            r##"domain = "example.org"
+signups = "approval"
+federation = false
+{extra}
+[quic]
+enabled = true
+
+[about]
+name = "Example Talk"
+description = "A server for the Kim family and friends."
+accent = "#1d4ed8"
+languages = ["English", "de"]
+location = "Run from Germany"
+contact_account = "kim"
+
+[owner]
+name = "kim"
+password_file = {password:?}
+"##,
+            password = password.display().to_string()
+        ),
+    )
+    .unwrap();
+    answers
+}
+
+#[test]
+fn setup_from_an_answers_file_writes_the_config_settings_and_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("hermod.toml");
+    let answers = setup_answers(dir.path(), "");
+    let out = ok(
+        &config,
+        &["setup", "--answers", answers.to_str().unwrap()],
+        None,
+    );
+    assert!(
+        !out.contains("correct horse"),
+        "the password was shown: {out}"
+    );
+    assert!(out.contains("Created kim, the server's Owner."), "{out}");
+    assert!(out.contains("sudo systemctl enable --now hermod"), "{out}");
+    assert!(out.contains("Open UDP port 7373"), "{out}");
+    assert!(out.contains("is valid."), "config check did not run: {out}");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("domain = \"example.org\""), "{text}");
+    assert!(text.contains("# The domain users are addressed under"));
+
+    let check = ok(&config, &["config", "check"], None);
+    assert!(check.contains("Domain: example.org"), "{check}");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let db = Db::open_read_only(&dir.path().join("hermod.db"))
+                .await
+                .unwrap();
+            let kim = db.find_user("kim").await.unwrap().unwrap();
+            assert!(kim.is_owner());
+            assert_eq!(
+                db.signup_mode().await.unwrap(),
+                hermod_proto::SignupMode::Approval
+            );
+            assert_eq!(
+                db.setting("server_name").await.unwrap().as_deref(),
+                Some("Example Talk")
+            );
+            assert_eq!(
+                db.setting("accent").await.unwrap().as_deref(),
+                Some("#1d4ed8")
+            );
+            let info = hermod_server::about::load(&db).await.unwrap();
+            assert_eq!(info.languages, vec!["en", "de"]);
+            assert_eq!(info.contact_account.as_deref(), Some("kim"));
+            assert!(!info.publish_blocked && !info.publish_numbers);
+        });
+}
+
+#[test]
+fn a_dry_run_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("hermod.toml");
+    let answers = setup_answers(dir.path(), "");
+    let out = ok(
+        &config,
+        &["setup", "--answers", answers.to_str().unwrap(), "--dry-run"],
+        None,
+    );
+    assert!(out.contains("Dry run: nothing was written."), "{out}");
+    assert!(out.contains("Name: Example Talk"), "{out}");
+    assert!(!config.exists());
+    assert!(!dir.path().join("hermod.db").exists());
+}
+
+#[test]
+fn setup_again_keeps_comments_shows_the_change_and_copies_the_old_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("hermod.toml");
+    let answers = setup_answers(dir.path(), "");
+    ok(
+        &config,
+        &["setup", "--answers", answers.to_str().unwrap()],
+        None,
+    );
+    let first = std::fs::read_to_string(&config).unwrap();
+    let mine = first.replace("[database]", "# Sam's note: backups at night.\n[database]");
+    std::fs::write(&config, &mine).unwrap();
+
+    // Only what changes is given; the rest comes from what is there.
+    let again = dir.path().join("again.toml");
+    std::fs::write(&again, "web = false\n[about]\nname = \"Example Chat\"\n").unwrap();
+    let out = ok(
+        &config,
+        &["setup", "--answers", again.to_str().unwrap()],
+        None,
+    );
+    assert!(
+        out.contains("-enabled = true") && out.contains("+enabled = false"),
+        "{out}"
+    );
+    assert!(
+        out.contains("The server has an Owner already (kim): skipped."),
+        "{out}"
+    );
+    assert!(out.contains("Domain: example.org"), "{out}");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("# Sam's note: backups at night."), "{text}");
+    assert_eq!(text.lines().count(), mine.lines().count());
+    let backups: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("hermod.toml.bak-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(std::fs::read_to_string(backups[0].path()).unwrap(), mine);
+    let check = ok(&config, &["config", "check"], None);
+    assert!(check.contains("Web pages: off"), "{check}");
+}
+
+#[test]
+fn a_logo_is_set_and_refused_from_the_command_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("hermod.toml");
+    ok(
+        &config,
+        &["config", "init", "--domain", "example.org"],
+        None,
+    );
+    let svg = dir.path().join("logo.svg");
+    std::fs::write(&svg, "<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
+    let out = run(&config, &["brand", "logo", svg.to_str().unwrap()], None);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("PNG or WebP"));
+    let mut big = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+    big.resize(300 * 1024, 0);
+    let big_file = dir.path().join("big.png");
+    std::fs::write(&big_file, big).unwrap();
+    let out = run(
+        &config,
+        &["brand", "logo", big_file.to_str().unwrap()],
+        None,
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("at most 256 KB"));
+    let out = ok(&config, &["brand", "logo", "--remove"], None);
+    assert!(out.contains("There was no logo."), "{out}");
+}

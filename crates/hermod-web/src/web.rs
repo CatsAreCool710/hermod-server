@@ -33,11 +33,11 @@ use hermod_proto::{AdminRequest, SignupMode};
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 use serde::Deserialize;
 
+use hermod_server::AppState;
 use hermod_server::LoginStep;
 use hermod_server::accounts;
 use hermod_server::db::{AuthError, TokenKind, TokenUse};
 use hermod_server::web_api::{describe_signups, websocket_url};
-use hermod_server::{AppState, SERVER_NAME};
 
 use crate::{passkeys, password, reports, security};
 
@@ -151,9 +151,42 @@ const STYLE: &str = include_str!("style.css");
 /// cached copy.
 const STYLE_URL: &str = concat!("/style.css?v=", env!("CARGO_PKG_VERSION"));
 
+/// How the server presents itself on every page: its name (or its
+/// domain), and whether it has a logo and accent colors.
+#[derive(Clone)]
+pub(crate) struct Brand {
+    pub name: String,
+    pub domain: String,
+    /// When the logo was set, for its address; none without a logo.
+    pub logo: Option<i64>,
+    /// Whether there is an accent color, for the brand sheet's address.
+    pub accents: Option<String>,
+}
+
+impl Brand {
+    async fn load(state: &AppState) -> Brand {
+        let settings = state.settings();
+        let domain = state.config().domain.clone();
+        let accents = (settings.accent.is_some() || settings.accent_dark.is_some()).then(|| {
+            format!(
+                "{}{}",
+                settings.accent.as_deref().unwrap_or(""),
+                settings.accent_dark.as_deref().unwrap_or("")
+            )
+        });
+        Brand {
+            name: settings.name.unwrap_or_else(|| domain.clone()),
+            domain,
+            logo: state.db().brand_logo_changed().await.ok().flatten(),
+            accents,
+        }
+    }
+}
+
 tokio::task_local! {
-    /// The server's domain while a request is handled, for the page header.
-    static DOMAIN: String;
+    /// The server's name and branding while a request is handled, for
+    /// the page header, titles and footer.
+    static BRAND: Brand;
     /// The path of the page being handled, so the header's link to it can
     /// say it is the current page.
     static PATH: String;
@@ -168,11 +201,9 @@ pub(crate) async fn with_domain(
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_string();
-    DOMAIN
-        .scope(
-            state.config().domain.clone(),
-            PATH.scope(path, next.run(request)),
-        )
+    let brand = Brand::load(&state).await;
+    BRAND
+        .scope(brand, PATH.scope(path, next.run(request)))
         .await
 }
 
@@ -268,8 +299,32 @@ pub(crate) fn field(
     }
 }
 
+/// The server's name and branding for the page being made.
+pub(crate) fn brand() -> Option<Brand> {
+    BRAND.try_with(Brand::clone).ok()
+}
+
+/// The address of the server's logo, if it has one.
+pub(crate) fn logo_url(brand: &Brand) -> Option<String> {
+    brand.logo.map(|changed| format!("/logo?v={changed}"))
+}
+
+/// Where the project is, for the footer on every page.
+pub(crate) const PROJECT_URL: &str = "https://github.com/CatsAreCool710/hermod-server";
+
 pub(crate) fn page(title: &str, session: Option<&TokenUse>, body: Markup) -> Markup {
-    let domain = DOMAIN.try_with(String::clone).ok();
+    page_with(title, title, session, body)
+}
+
+/// A page whose heading differs from its title in the tab.
+pub(crate) fn page_with(
+    title: &str,
+    heading: &str,
+    session: Option<&TokenUse>,
+    body: Markup,
+) -> Markup {
+    let brand = brand();
+    let site = brand.as_ref().map_or("Hermod", |b| b.name.as_str());
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -278,18 +333,40 @@ pub(crate) fn page(title: &str, session: Option<&TokenUse>, body: Markup) -> Mar
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 meta name="referrer" content="no-referrer";
                 meta name="color-scheme" content="light dark";
-                title { (title) " - Hermod" }
+                title { (title) " - " (site) }
                 link rel="stylesheet" href=(STYLE_URL);
+                // The Owners' accent colors: a sheet the server makes
+                // from them, so no style is written into the page.
+                @if let Some(accents) = brand.as_ref().and_then(|b| b.accents.as_deref()) {
+                    link rel="stylesheet" href=(format!("/brand.css?v={}", accents.replace('#', "")));
+                }
+                @if let Some(logo) = brand.as_ref().and_then(logo_url) {
+                    link rel="icon" href=(logo);
+                }
             }
             body {
                 a class="skip" href="#main" { "Skip to content" }
                 header class="site-header" {
                     div class="bar" {
                         p class="brand" {
-                            span class="name" { "Hermod" }
-                            @if let Some(domain) = &domain {
-                                " "
-                                span class="domain" { (domain) }
+                            @if let Some(b) = &brand {
+                                a class="name" href="/" {
+                                    @if let Some(logo) = logo_url(b) {
+                                        // Screen readers say the name from
+                                        // the logo, once; the text beside
+                                        // it is for the eye.
+                                        img class="logo" src=(logo) alt=(b.name) width="32" height="32";
+                                        span aria-hidden="true" { (b.name) }
+                                    } @else {
+                                        (b.name)
+                                    }
+                                }
+                                @if b.name != b.domain {
+                                    " "
+                                    span class="domain" { (b.domain) }
+                                }
+                            } @else {
+                                span class="name" { "Hermod" }
                             }
                         }
                         nav aria-label="Site" {
@@ -299,6 +376,9 @@ pub(crate) fn page(title: &str, session: Option<&TokenUse>, body: Markup) -> Mar
                                     (nav_link("/account", "Your account"))
                                     @if s.account.is_admin() {
                                         (nav_link("/admin", "Admin"))
+                                    }
+                                    @if s.account.is_owner() {
+                                        (nav_link("/admin/server", "Branding"))
                                     }
                                     // Moderators too: the reports are
                                     // for all of the server's staff.
@@ -321,8 +401,16 @@ pub(crate) fn page(title: &str, session: Option<&TokenUse>, body: Markup) -> Mar
                     }
                 }
                 main id="main" tabindex="-1" {
-                    h1 { (title) }
+                    h1 { (heading) }
                     (body)
+                }
+                // On every page, whatever the Owners set.
+                footer class="site-footer" {
+                    p {
+                        a href="/about" { "About this server" }
+                        " · "
+                        "Powered by " a href=(PROJECT_URL) { "Hermod" }
+                    }
                 }
             }
         }
@@ -449,11 +537,31 @@ async fn home(State(state): State<AppState>, jar: CookieJar) -> Response {
     let s = session(&state, &jar).await;
     let mode = state.db().signup_mode().await.unwrap_or_default();
     let domain = &state.config().domain;
-    page(
-        &format!("Hermod for {domain}"),
+    let settings = state.settings();
+    let about = hermod_server::about::published(
+        state.db(),
+        state.config(),
+        settings.description.clone(),
+        None,
+    )
+    .await
+    .unwrap_or_default();
+    let name = settings.name.unwrap_or_else(|| domain.clone());
+    page_with(
+        "Home",
+        &format!("Welcome to {name}"),
         s.as_ref(),
         html! {
-            p class="lead" { "This is the push-to-talk server for " strong { (domain) } ". People here have addresses like kim@" (domain) "." }
+            @if let Some(logo) = brand().as_ref().and_then(logo_url) {
+                img class="about-logo" src=(logo) alt=(name) width="96" height="96";
+            }
+            @if let Some(d) = &about.description {
+                p class="lead" { (d) }
+            } @else {
+                p class="lead" { "This is the push-to-talk server for " strong { (domain) } "." }
+            }
+            (crate::about::facts(&state, &about, mode, true))
+            p { a href="/about" { "More about this server" } ", and what it can and cannot see." }
             div class="card" {
                 @if let Some(s) = &s {
                     p { "You are logged in as " strong { (s.account.username) "@" (domain) } ". " a href="/account" { "Go to your account" } "." }
@@ -466,7 +574,6 @@ async fn home(State(state): State<AppState>, jar: CookieJar) -> Response {
                     }
                 }
             }
-            p class="hint small" { (SERVER_NAME) }
         },
     )
     .into_response()

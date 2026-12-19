@@ -45,10 +45,37 @@ Each page's title is in bold. The pages are plain HTML forms. Every page
 has links to **Home**, and either **Your account** (and **Admin**, for
 Admins and Owners) or **Log in** and **Sign up**.
 
-- `/`, **Hermod for** and the domain: says which server this is, and
-  links to log in and, as the sign-up mode allows, to **Sign up** or **Ask
-  for an account**. With sign-ups closed it says "Sign-ups are closed. Ask
-  an Admin of this server for an account or an invite."
+Every page's title in the browser is the page's name, a dash and the
+server's name (or its domain), such as "Log in - Example Talk". The
+header shows the server's logo, if it has one, and its name, linked to
+the home page; a screen reader says the name once, from the logo's text.
+Every page ends with **About this server** and "Powered by Hermod", a
+link to the project, which Owners cannot take away. See
+[how the server presents itself](configuration.md#how-the-server-presents-itself).
+
+- `/`, **Welcome to** and the server's name: its logo, its description,
+  where people's addresses are, how sign-ups work, its languages and
+  location, a link to **More about this server**, and links to log in
+  and, as the sign-up mode allows, to **Sign up** or **Ask for an
+  account**. With sign-ups closed it says "Sign-ups are closed. Ask an
+  Admin of this server for an account or an invite."
+- `/about`, **About** and the name: the logo, the description, then
+  **Addresses**, **Sign-ups**, **Languages**, **Location**, **Contact**
+  (the contact, if any, and that reports from the app go to the staff),
+  **Accounts** (only when the Owners publish the numbers) and
+  **Version**; a **Privacy** section linking to what the server can and
+  cannot see and to the Owners' terms and privacy policy; and **Blocked
+  servers**, with reasons, only when the Owners publish them.
+- `/about/privacy`, **What this server can and cannot see**, made from
+  its settings: the history it keeps, which network addresses its logs
+  keep, whether federation and push are on.
+- `/about/terms` and `/about/privacy-policy`: the Owners' text, when they
+  wrote one.
+- `/admin/server`, **Server branding and information**, for Owners: the
+  name, description and accent colors; the logo (**Upload logo**,
+  **Remove the logo**); and the server information (languages, location,
+  contact, terms, privacy policy, and what to publish). A refused color
+  or logo says why by its field.
 - `/signup`, **Sign up**, or **Ask for an account** when sign-ups need
   approval: **Username**, **Password** and **Confirm password**, and with
   approval, **Note to the Admins (optional)**. Runs a script.
@@ -165,6 +192,11 @@ need a name, not an IP address.
 A web login lasts 12 hours, or until the person logs out of that browser.
 
 ## Scripts and security headers
+
+The logo is served from `/logo` and the Owners' accent colors from
+`/brand.css`, a sheet the server makes from colors it checked; both come
+from the server itself, so the policy below stays as strict with a brand
+as without.
 
 Only password pages (**Log in**, **Sign up**, **Password and passkeys**,
 **Set a new password** and **Delete your account**) run the site’s OPAQUE script,

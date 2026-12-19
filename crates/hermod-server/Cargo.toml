@@ -89,6 +89,11 @@ http-body-util = "0.1"
 # The live link to another server, as its client: the upgrade itself is
 # made with reqwest, like every other request to another server.
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+csscolorparser = "0.9.2"
+# WCAG 2.1 contrast of an accent color with the pages' backgrounds.
+palette = { version = "0.7.7", default-features = false, features = ["std"] }
+# Checks and re-encodes a logo: PNG and WebP only.
+image = { version = "0.25.10", default-features = false, features = ["png", "webp"] }
 
 [dev-dependencies]
 hermod-e2ee = { path = "../../protocol/crates/hermod-e2ee" }

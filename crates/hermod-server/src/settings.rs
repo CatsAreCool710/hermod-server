@@ -14,6 +14,9 @@ use crate::{Config, Db};
 use hermod_proto::moderation::{PacketLength, VoiceQuality};
 
 const NAME: &str = "server_name";
+const DESCRIPTION: &str = "server_description";
+const ACCENT: &str = "accent";
+const ACCENT_DARK: &str = "accent_dark";
 const TALK: &str = "talk_seconds";
 const VOICE_QUALITY: &str = "voice_quality";
 const VOICE_PACKET_MS: &str = "voice_packet_ms";
@@ -30,6 +33,9 @@ const IDLE_DAYS: &str = "idle_days";
 pub fn from_config(config: &Config) -> ServerSettings {
     ServerSettings {
         name: None,
+        description: None,
+        accent: None,
+        accent_dark: None,
         signups: Default::default(),
         talk_seconds: config.max_talk.as_secs() as u32,
         voice_quality: config.voice_quality,
@@ -55,6 +61,21 @@ pub async fn load(db: &Db, config: &Config) -> anyhow::Result<ServerSettings> {
     s.signups = db.signup_mode().await?;
     if let Some(v) = db.setting(NAME).await? {
         s.name = hermod_proto::server_name(&v).ok().flatten();
+    }
+    if let Some(v) = db.setting(DESCRIPTION).await? {
+        s.description = hermod_proto::about::description(&v).ok().flatten();
+    }
+    // A color that no longer passes (the pages' backgrounds changed) is
+    // dropped, so the pages stay readable.
+    if let Some(v) = db.setting(ACCENT).await? {
+        s.accent = crate::brand::accent(&v, crate::brand::Theme::Light)
+            .ok()
+            .flatten();
+    }
+    if let Some(v) = db.setting(ACCENT_DARK).await? {
+        s.accent_dark = crate::brand::accent(&v, crate::brand::Theme::Dark)
+            .ok()
+            .flatten();
     }
     if let Some(v) = db.setting(TALK).await?.and_then(|v| v.parse().ok()) {
         s.talk_seconds = v;
@@ -101,6 +122,9 @@ pub async fn load(db: &Db, config: &Config) -> anyhow::Result<ServerSettings> {
         );
         return Ok(ServerSettings {
             name: s.name,
+            description: s.description,
+            accent: s.accent,
+            accent_dark: s.accent_dark,
             signups: s.signups,
             ..first
         });
@@ -136,6 +160,18 @@ pub async fn save(db: &Db, change: &SettingsChange, next: &ServerSettings) -> an
         match &next.name {
             Some(name) => db.set_setting(NAME, name).await?,
             None => db.delete_setting(NAME).await?,
+        }
+    }
+    for (changed, key, value) in [
+        (change.description.is_some(), DESCRIPTION, &next.description),
+        (change.accent.is_some(), ACCENT, &next.accent),
+        (change.accent_dark.is_some(), ACCENT_DARK, &next.accent_dark),
+    ] {
+        if changed {
+            match value {
+                Some(v) => db.set_setting(key, v).await?,
+                None => db.delete_setting(key).await?,
+            }
         }
     }
     if change.signups.is_some() {
@@ -187,6 +223,23 @@ pub fn describe(before: &ServerSettings, after: &ServerSettings) -> String {
             Some(name) => format!("The server is now called {name}."),
             None => "The server no longer has a name.".to_string(),
         });
+    }
+    if before.description != after.description {
+        said.push(match &after.description {
+            Some(_) => "The server's description changed.".to_string(),
+            None => "The server no longer has a description.".to_string(),
+        });
+    }
+    for (b, a, theme) in [
+        (&before.accent, &after.accent, "light"),
+        (&before.accent_dark, &after.accent_dark, "dark"),
+    ] {
+        if b != a {
+            said.push(match a {
+                Some(color) => format!("The web pages' {theme} accent color is now {color}."),
+                None => format!("The web pages' {theme} accent color is Hermod's again."),
+            });
+        }
     }
     if before.signups != after.signups {
         said.push(format!(
