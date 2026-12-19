@@ -949,6 +949,30 @@ impl Db {
     ///   withdrawn;
     /// * the staff's actions go after `audit_days`.
     pub async fn sweep_reports(&self, times: ReportTimes, now: i64) -> anyhow::Result<()> {
+        let open_before = now - i64::from(times.open_days) * DAY;
+        let contents_before = now - i64::from(times.keep_days) * DAY;
+        let summary_before = now - i64::from(times.summary_days) * DAY;
+        let audit_before = now - i64::from(times.audit_days) * DAY;
+        // Most minute ticks have no work. Only use this read to skip a
+        // tick. The write still checks each deadline on the current rows.
+        let due: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM reports
+                 WHERE (state = 'open' AND at < ?1)
+                    OR (state = 'resolved' AND contents = 1
+                        AND (resolved_at < ?2 OR resolved_by = 'the server'))
+                    OR (state != 'open' AND resolved_at < ?3)
+             ) OR EXISTS(SELECT 1 FROM admin_actions WHERE at < ?4)",
+        )
+        .bind(open_before)
+        .bind(contents_before)
+        .bind(summary_before)
+        .bind(audit_before)
+        .fetch_one(&self.pool)
+        .await?;
+        if !due {
+            return Ok(());
+        }
         let mut tx = self.begin_write().await?;
         sqlx::query(
             "UPDATE reports SET state = 'resolved', outcome = 'no-action', resolved_at = ?1,
@@ -956,16 +980,15 @@ impl Db {
              WHERE state = 'open' AND at < ?2",
         )
         .bind(now)
-        .bind(now - i64::from(times.open_days) * DAY)
+        .bind(open_before)
         .execute(&mut *tx)
         .await?;
-        let before = now - i64::from(times.keep_days) * DAY;
         sqlx::query(
             "DELETE FROM report_audio WHERE report IN
                  (SELECT id FROM reports WHERE state = 'resolved' AND contents = 1
                                            AND (resolved_at < ?1 OR resolved_by = 'the server'))",
         )
-        .bind(before)
+        .bind(contents_before)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
@@ -973,15 +996,15 @@ impl Db {
              WHERE state = 'resolved' AND contents = 1
                AND (resolved_at < ?1 OR resolved_by = 'the server')",
         )
-        .bind(before)
+        .bind(contents_before)
         .execute(&mut *tx)
         .await?;
         sqlx::query("DELETE FROM reports WHERE state != 'open' AND resolved_at < ?")
-            .bind(now - i64::from(times.summary_days) * DAY)
+            .bind(summary_before)
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM admin_actions WHERE at < ?")
-            .bind(now - i64::from(times.audit_days) * DAY)
+            .bind(audit_before)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -1644,7 +1667,10 @@ mod tests {
         .unwrap();
 
         // Nothing goes before its time.
+        let writers = || db.writers.load(std::sync::atomic::Ordering::Relaxed);
+        let before = writers();
         db.sweep_reports(times, 100 + 89 * DAY).await.unwrap();
+        assert_eq!(writers(), before);
         let kept = db.report_with_audio(&resolved).await.unwrap().unwrap();
         assert!(kept.contents);
         assert_eq!(kept.report.items, items);
@@ -1683,6 +1709,10 @@ mod tests {
         assert!(db.report(&resolved).await.unwrap().is_none());
         assert!(db.report(&open).await.unwrap().is_some());
         assert_eq!(db.audit_list(0).await.unwrap().len(), 1);
+        db.sweep_reports(times, 101 + 546 * DAY).await.unwrap();
+        assert!(db.report(&open).await.unwrap().is_none());
+        assert_eq!(db.audit_list(0).await.unwrap().len(), 1);
+        // An audit entry alone must still trigger cleanup.
         let later = crate::history::now() + 731 * DAY;
         db.sweep_reports(times, later).await.unwrap();
         assert!(db.report(&open).await.unwrap().is_none());

@@ -4287,18 +4287,28 @@ async fn a_hubs_number_that_comes_round_keeps_the_new_item_and_spares_the_old() 
     let db = Db::open_in_memory().await.unwrap();
     let key = crate::db::hub_key("room", ORG);
     let at = crate::history::now();
-    let old = db.store_hub_text(&key, 5, at, 0, b"old").await.unwrap();
+    let text = crate::db::Window::text(hermod_proto::Retention::ANY, at);
+    let voice = crate::db::Window::voice(hermod_proto::Retention::ANY, at);
+    let old = db
+        .store_hub_text(&key, 5, at, 0, b"old", text)
+        .await
+        .unwrap();
     assert!(old.is_some());
     // The same item again is the one already kept.
     assert_eq!(
-        db.store_hub_text(&key, 5, at, 0, b"old").await.unwrap(),
+        db.store_hub_text(&key, 5, at, 0, b"old", text)
+            .await
+            .unwrap(),
         old
     );
     // The hub's database was put back, and it numbers a new message as
     // it numbered an older one. The new one is kept, under that number;
     // the old one stays, and no longer answers to it, so that deleting
     // the new one at the hub leaves the old one alone.
-    let new = db.store_hub_text(&key, 5, at, 0, b"new").await.unwrap();
+    let new = db
+        .store_hub_text(&key, 5, at, 0, b"new", text)
+        .await
+        .unwrap();
     assert!(new.is_some() && new != old, "{new:?} and {old:?}");
     assert_eq!(db.seq_of_hub_item(&key, 5).await.unwrap(), new);
     assert_eq!(db.hub_seq_of(&key, old.unwrap()).await.unwrap(), None);
@@ -4315,15 +4325,15 @@ async fn a_hubs_number_that_comes_round_keeps_the_new_item_and_spares_the_old() 
         epoch: 1,
         millis: 60,
     };
-    let first = db.store_hub_turn(6, turn(b"first")).await.unwrap();
+    let first = db.store_hub_turn(6, turn(b"first"), voice).await.unwrap();
     assert!(first.is_some());
     assert!(
-        db.store_hub_turn(6, turn(b"first"))
+        db.store_hub_turn(6, turn(b"first"), voice)
             .await
             .unwrap()
             .is_none()
     );
-    let second = db.store_hub_turn(6, turn(b"second")).await.unwrap();
+    let second = db.store_hub_turn(6, turn(b"second"), voice).await.unwrap();
     assert!(
         second.is_some(),
         "a new voice message was taken for an old one"
@@ -4391,12 +4401,16 @@ async fn a_report_passed_on_names_items_by_the_numbers_of_the_server_it_goes_to(
     let at = crate::history::now();
     net.db.opened_hub_room(&room, ORG, at).await.unwrap();
     let key = crate::db::hub_key(&room, ORG);
+    let text = crate::db::Window::text(hermod_proto::Retention::ANY, at);
     for filler in [b"a", b"b", b"c"] {
-        net.db.store_hub_text(&key, 0, at, 0, filler).await.unwrap();
+        net.db
+            .store_hub_text(&key, 0, at, 0, filler, text)
+            .await
+            .unwrap();
     }
     let own = net
         .db
-        .store_hub_text(&key, 41, at, 0, b"sealed")
+        .store_hub_text(&key, 41, at, 0, b"sealed", text)
         .await
         .unwrap()
         .unwrap();

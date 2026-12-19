@@ -4712,12 +4712,18 @@ async fn handle_inner(
                 // may have moved away since it was checked: then it is not
                 // kept there, nor sent on.
                 let Some(seq) = db
-                    .store_message(&permit, owner.as_deref(), at, item.epoch, &item.data)
+                    .store_message(
+                        &permit,
+                        owner.as_deref(),
+                        at,
+                        item.epoch,
+                        &item.data,
+                        Window::text(retention, at),
+                    )
                     .await?
                 else {
                     return Ok(refuse(room, "The channel moved. Open it again."));
                 };
-                db.prune_room(&room, retention, at).await?;
                 seq
             } else {
                 db.note_said(&permit, at).await?;

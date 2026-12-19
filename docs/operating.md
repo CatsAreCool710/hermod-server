@@ -593,6 +593,10 @@ a new database.
 The apps check the protocol version in the discovery document, and refuse
 a server whose version is not theirs, saying which one needs updating.
 
+Migration 0063 adds an index on room and item kind. Building it reads the
+stored history once and needs disk space for the index alongside the
+usual backup. It leaves the messages and recordings in place.
+
 ### The copy made before a database update
 
 Before it runs migrations on a database that already holds something,
@@ -686,8 +690,12 @@ is stored.
 
 ### When it is deleted
 
-- When it is older, or more, than the limits allow. The server checks
-  every minute.
+- Storing a text message enforces the room's text limits in the same
+  transaction. Storing a recording does the same for voice. This also
+  applies to copies kept by a server following the room.
+- The server checks both kinds every minute, including in quiet rooms.
+  It skips the room's cleanup write when nothing is due. Requests for
+  history and playback still apply the limits at the time of the request.
 - When a member deletes their own message for everyone, or a channel's
   staff delete one.
 - When a contact conversation is closed.

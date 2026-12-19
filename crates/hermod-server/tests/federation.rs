@@ -4192,10 +4192,11 @@ async fn a_report_is_passed_on_only_as_its_reporter_allows() {
     // its third item is the one the other server numbered 41.
     let followed = hermod_server::db::hub_key(&key.id(), NET);
     let mut own = None;
+    let text = hermod_server::db::Window::text(hermod_proto::Retention::ANY, 1_765_400_000);
     for (theirs, data) in [(39, b"a"), (40, b"b"), (41, b"c")] {
         own = org
             .db
-            .store_hub_text(&followed, theirs, 1_765_400_000, 0, data)
+            .store_hub_text(&followed, theirs, 1_765_400_000, 0, data, text)
             .await
             .unwrap();
     }

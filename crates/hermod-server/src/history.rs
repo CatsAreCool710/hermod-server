@@ -225,6 +225,12 @@ pub(crate) async fn store_recording(
     if !state.throttle.store(r.user_id, r.note.len() + r.bytes) {
         return Ok(());
     }
+    // The room may have emptied while the recording was queued.
+    let open = state.rooms.lock().retention(&r.room);
+    let keep = match open {
+        Some(keep) => keep,
+        None => stored_retention(state, &r.room).await?,
+    };
     // Check the room and admission inside the write, after queueing.
     let Some(turn) = state
         .db
@@ -238,15 +244,18 @@ pub(crate) async fn store_recording(
                 epoch: r.epoch,
                 millis: r.millis,
             },
-            Some(permit),
+            permit,
+            crate::db::Window::voice(keep, now()),
         )
         .await?
     else {
         return Ok(());
     };
-    let retention = state.rooms.lock().retention(&r.room);
-    if let Some(retention) = retention
-        && let Err(e) = state.db.prune_room(&r.room, retention, now()).await
+    // Honor a retention reduction that raced the queued write.
+    let current = state.rooms.lock().retention(&r.room);
+    if let Some(limit) = current
+        && limit.min(keep) != keep
+        && let Err(e) = state.db.prune_room(&r.room, limit, now()).await
     {
         tracing::error!("pruning a room's history: {e:#}");
     }
@@ -332,6 +341,11 @@ pub(crate) async fn sweeper(state: AppState) {
     }
 }
 
+async fn stored_retention(state: &AppState, room: &str) -> anyhow::Result<Retention> {
+    let channel = state.db.channel_by_room(room).await?.map(|(_, c)| c);
+    retention(state, room, channel.as_ref()).await
+}
+
 async fn sweep(state: &AppState) -> anyhow::Result<()> {
     let now = now();
     if !crate::clock::may_delete_by_time() {
@@ -340,8 +354,7 @@ async fn sweep(state: &AppState) -> anyhow::Result<()> {
         return Ok(());
     }
     for room in state.db.rooms_with_items().await? {
-        let channel = state.db.channel_by_room(&room).await?.map(|(_, c)| c);
-        let keep = retention(state, &room, channel.as_ref()).await?;
+        let keep = stored_retention(state, &room).await?;
         state.db.prune_room(&room, keep, now).await?;
     }
     state.db.cap_voice(state.config.voice_total).await?;

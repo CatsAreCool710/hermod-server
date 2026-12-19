@@ -87,7 +87,6 @@ pub struct NewTurn<'a> {
 /// One item to store.
 struct NewItem<'a> {
     room: &'a str,
-    sender: Option<&'a Permit>,
     kind: Kind,
     owner: Option<&'a [u8]>,
     at: i64,
@@ -101,7 +100,6 @@ impl<'a> NewItem<'a> {
     fn text(room: &'a str, owner: Option<&'a [u8]>, at: i64, epoch: u64, data: &'a [u8]) -> Self {
         Self {
             room,
-            sender: None,
             kind: Kind::Text,
             owner,
             at,
@@ -174,16 +172,97 @@ fn batch<T>(
     (out, false)
 }
 
+/// The newest excess item and whether anything is too old. The count
+/// runs over one kind, including items that will also expire by age.
+/// A late delivery can have a newer sequence and an older timestamp.
+async fn excess(
+    conn: &mut sqlx::SqliteConnection,
+    room: &str,
+    kind: Kind,
+    window: Window,
+    newest: i64,
+) -> anyhow::Result<(Option<i64>, bool)> {
+    // Until the shared sequence exceeds the limit even a room with
+    // just this kind fits. OFFSET count skips every item we can keep.
+    Ok(sqlx::query_as(
+        "SELECT CASE WHEN ?5 > ?3 THEN
+            (SELECT seq FROM room_items WHERE room=?1 AND kind=?2
+             ORDER BY seq DESC LIMIT 1 OFFSET ?3)
+         END,
+         CASE WHEN ?3 > 0 THEN EXISTS(
+            SELECT 1 FROM room_items WHERE room=?1 AND kind=?2 AND at<?4
+         ) ELSE 0 END",
+    )
+    .bind(room)
+    .bind(kind as i64)
+    .bind(i64::from(window.count))
+    .bind(window.since)
+    .bind(newest)
+    .fetch_one(conn)
+    .await?)
+}
+
+async fn trim_in(
+    conn: &mut sqlx::SqliteConnection,
+    room: &str,
+    kind: Kind,
+    window: Window,
+    newest: i64,
+) -> anyhow::Result<()> {
+    let (through, expired) = excess(conn, room, kind, window, newest).await?;
+    // Keep the common count-only delete a bounded sequence range.
+    let query = match (through, expired) {
+        (None, false) => return Ok(()),
+        (Some(seq), false) => {
+            sqlx::query("DELETE FROM room_items WHERE room=?2 AND kind=?3 AND seq<=?1").bind(seq)
+        }
+        (None, true) => sqlx::query("DELETE FROM room_items WHERE room=?2 AND kind=?3 AND at<?1")
+            .bind(window.since),
+        (Some(seq), true) => {
+            sqlx::query("DELETE FROM room_items WHERE room=?3 AND kind=?4 AND (seq<=?1 OR at<?2)")
+                .bind(seq)
+                .bind(window.since)
+        }
+    };
+    query.bind(room).bind(kind as i64).execute(conn).await?;
+    Ok(())
+}
+
+/// Compare the sealed text or talk note. A replay of the same item
+/// needs no writer, sequence number or second voice notification.
+async fn hub_copy(
+    conn: &mut sqlx::SqliteConnection,
+    room: &str,
+    hub_seq: u64,
+    data: &[u8],
+) -> anyhow::Result<Option<(i64, bool)>> {
+    Ok(
+        sqlx::query_as("SELECT seq, data=?3 FROM room_items WHERE room=?1 AND hub_seq=?2")
+            .bind(room)
+            .bind(hub_seq as i64)
+            .bind(data)
+            .fetch_optional(conn)
+            .await?,
+    )
+}
+
+/// Only a locally granted item can mark activity. The follower keeps
+/// the original sequence number alongside its own, for remote erasure.
+enum Source<'a> {
+    Local,
+    Granted(&'a Permit, Window),
+    Followed(u64, Window),
+}
+
 impl Db {
     /// Stores an item under the room's next sequence number, and returns
     /// it. None if a channel moved away from the room: a message or turn
     /// still on its way as the channel moved is not kept there. Checked in
     /// the statement that numbers it, so a move cannot slip in between.
-    async fn store(&self, item: NewItem<'_>) -> anyhow::Result<Option<u64>> {
+    async fn store(&self, item: NewItem<'_>, source: Source<'_>) -> anyhow::Result<Option<u64>> {
         let NewItem {
             room,
             kind,
-            sender,
             owner,
             at,
             data,
@@ -195,17 +274,37 @@ impl Db {
         if super::groups::permits::blocked(&mut tx, room, epoch).await? {
             return Ok(None);
         }
-        if let Some(permit) = sender {
-            // Voice marked activity on the grant. A recording may be
-            // queued across a refresh and must never mark it again.
-            let current = match kind {
-                Kind::Text => Self::mark_activity(&mut tx, permit, at).await?,
-                Kind::Voice => permit.matches_recording(&mut tx, room, epoch).await?,
-            };
-            if !current {
-                return Ok(None);
+        let (hub_seq, window) = match source {
+            Source::Local => (None, None),
+            Source::Granted(permit, window) => {
+                // Voice marked activity on the grant. A recording may be
+                // queued across a refresh and must never mark it again.
+                let current = match kind {
+                    Kind::Text => Self::mark_activity(&mut tx, permit, at).await?,
+                    Kind::Voice => permit.matches_recording(&mut tx, room, epoch).await?,
+                };
+                if !current {
+                    return Ok(None);
+                }
+                (None, Some(window))
             }
-        }
+            Source::Followed(hub_seq, window) => {
+                // Recheck the mapping under the writer. A restored hub can
+                // reuse a number. Only detach the old item if the replacement
+                // and its new number can be committed together.
+                if let Some((old, same)) = hub_copy(&mut tx, room, hub_seq, data).await? {
+                    if same {
+                        return Ok((kind == Kind::Text).then_some(old as u64));
+                    }
+                    sqlx::query("UPDATE room_items SET hub_seq=NULL WHERE room=? AND seq=?")
+                        .bind(room)
+                        .bind(old)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                (Some(hub_seq as i64), Some(window))
+            }
+        };
         let seq: Option<i64> = sqlx::query_scalar(
             "INSERT INTO room_seq (room, next) SELECT ?1, 1
               WHERE NOT EXISTS (SELECT 1 FROM moved_rooms WHERE room = ?1)
@@ -219,8 +318,8 @@ impl Db {
         };
         let size = data.len() + frames.map_or(0, <[u8]>::len);
         sqlx::query(
-            "INSERT INTO room_items (room, seq, at, kind, owner, data, frames, epoch, millis, size)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO room_items (room, seq, at, kind, owner, data, frames, epoch, millis, size, hub_seq)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(room)
         .bind(seq)
@@ -232,14 +331,21 @@ impl Db {
         .bind(epoch as i64)
         .bind(i64::from(millis))
         .bind(size as i64)
+        .bind(hub_seq)
         .execute(&mut *tx)
         .await?;
+        if let Some(mut window) = window {
+            if !crate::clock::may_delete_by_time() {
+                window.since = i64::MIN;
+            }
+            trim_in(&mut tx, room, kind, window, seq).await?;
+        }
         tx.commit().await?;
         Ok(Some(seq as u64))
     }
 
     /// A host numbers the accepted message and records its activity
-    /// together. A follower storing a delivery never requests a refresh.
+    /// and retention limit together.
     pub(crate) async fn store_message(
         &self,
         permit: &Permit,
@@ -247,12 +353,57 @@ impl Db {
         at: i64,
         epoch: u64,
         data: &[u8],
+        window: Window,
     ) -> anyhow::Result<Option<u64>> {
-        self.store(NewItem {
-            sender: Some(permit),
-            ..NewItem::text(&permit.admission().group.room, owner, at, epoch, data)
-        })
+        self.store(
+            NewItem::text(&permit.admission().group.room, owner, at, epoch, data),
+            Source::Granted(permit, window),
+        )
         .await
+    }
+
+    /// Keep a message delivered by the hub under its local sequence
+    /// number. Return the same number on replay.
+    pub async fn store_hub_text(
+        &self,
+        room: &str,
+        hub_seq: u64,
+        at: i64,
+        epoch: u64,
+        data: &[u8],
+        window: Window,
+    ) -> anyhow::Result<Option<u64>> {
+        if let Some((seq, true)) =
+            hub_copy(&mut *self.pool.acquire().await?, room, hub_seq, data).await?
+        {
+            return Ok(Some(seq as u64));
+        }
+        self.store(
+            NewItem::text(room, None, at, epoch, data),
+            Source::Followed(hub_seq, window),
+        )
+        .await
+    }
+
+    /// Return a new recording only once, even if the hub retries it.
+    pub async fn store_hub_turn(
+        &self,
+        hub_seq: u64,
+        turn: NewTurn<'_>,
+        window: Window,
+    ) -> anyhow::Result<Option<TurnInfo>> {
+        if let Some((_, true)) = hub_copy(
+            &mut *self.pool.acquire().await?,
+            turn.room,
+            hub_seq,
+            turn.note,
+        )
+        .await?
+        {
+            return Ok(None);
+        }
+        self.store_recorded(turn, Source::Followed(hub_seq, window))
+            .await
     }
 
     /// Keeps a sealed text message. Returns its sequence number, or None
@@ -265,36 +416,47 @@ impl Db {
         epoch: u64,
         data: &[u8],
     ) -> anyhow::Result<Option<u64>> {
-        self.store(NewItem::text(room, owner, at, epoch, data))
+        self.store(NewItem::text(room, owner, at, epoch, data), Source::Local)
             .await
     }
 
     /// Keeps a voice turn. None if a channel moved away from the room.
     pub async fn store_turn(&self, turn: NewTurn<'_>) -> anyhow::Result<Option<TurnInfo>> {
-        self.store_turn_from(turn, None).await
+        self.store_recorded(turn, Source::Local).await
     }
 
-    /// The host checks the original grant. Followers store a delivery
-    /// from the hub without issuing a local floor permit.
+    /// A queued recording is checked against the original floor grant.
     pub(crate) async fn store_turn_from(
         &self,
         turn: NewTurn<'_>,
-        sender: Option<&Permit>,
+        sender: &Permit,
+        window: Window,
+    ) -> anyhow::Result<Option<TurnInfo>> {
+        self.store_recorded(turn, Source::Granted(sender, window))
+            .await
+    }
+
+    async fn store_recorded(
+        &self,
+        turn: NewTurn<'_>,
+        source: Source<'_>,
     ) -> anyhow::Result<Option<TurnInfo>> {
         let packed = pack(turn.frames)?;
         let size = (turn.note.len() + packed.len()) as u32;
         let Some(seq) = self
-            .store(NewItem {
-                room: turn.room,
-                sender,
-                kind: Kind::Voice,
-                owner: turn.owner,
-                at: turn.at,
-                data: turn.note,
-                frames: Some(&packed),
-                epoch: turn.epoch,
-                millis: turn.millis,
-            })
+            .store(
+                NewItem {
+                    room: turn.room,
+                    kind: Kind::Voice,
+                    owner: turn.owner,
+                    at: turn.at,
+                    data: turn.note,
+                    frames: Some(&packed),
+                    epoch: turn.epoch,
+                    millis: turn.millis,
+                },
+                source,
+            )
             .await?
         else {
             return Ok(None);
@@ -502,24 +664,30 @@ impl Db {
         retention: Retention,
         now: i64,
     ) -> anyhow::Result<()> {
-        let by_time = crate::clock::may_delete_by_time();
-        for (kind, mut window) in [
+        let mut windows = [
             (Kind::Text, Window::text(retention, now)),
             (Kind::Voice, Window::voice(retention, now)),
-        ] {
-            if !by_time {
-                window.since = window.since.min(0);
+        ];
+        if !crate::clock::may_delete_by_time() {
+            for (_, window) in &mut windows {
+                window.since = i64::MIN;
             }
-            let floor = self.floor(room, kind, window).await?;
-            sqlx::query(
-                "DELETE FROM room_items WHERE room = ? AND kind = ? AND (seq < ? OR at < ?)",
-            )
-            .bind(room)
-            .bind(kind as i64)
-            .bind(floor)
-            .bind(window.since)
-            .execute(&self.pool)
-            .await?;
+        }
+        // A quiet room usually has nothing due. Drop the reader before
+        // asking for the writer, including on single-connection pools.
+        let mut conn = self.pool.acquire().await?;
+        for (kind, window) in windows {
+            if excess(&mut conn, room, kind, window, i64::MAX).await? != (None, false) {
+                drop(conn);
+                let mut tx = self.begin_write().await?;
+                // Never reuse a cutoff from the read. New items, an
+                // erasure or a room reset may have intervened.
+                for (kind, window) in windows {
+                    trim_in(&mut tx, room, kind, window, i64::MAX).await?;
+                }
+                tx.commit().await?;
+                break;
+            }
         }
         Ok(())
     }
@@ -607,9 +775,14 @@ impl Db {
     /// Hands pages that deletions freed back to the file system, for a
     /// database made with incremental auto-vacuum; does nothing otherwise.
     pub async fn vacuum_freed(&self) -> anyhow::Result<()> {
-        sqlx::raw_sql("PRAGMA incremental_vacuum")
-            .execute(&self.pool)
+        let free: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+            .fetch_one(&self.pool)
             .await?;
+        if free > 0 {
+            sqlx::raw_sql("PRAGMA incremental_vacuum")
+                .execute(&self.pool)
+                .await?;
+        }
         Ok(())
     }
 
@@ -729,10 +902,17 @@ impl Db {
 
     /// Deletes announcements that have expired.
     pub async fn sweep_announcements(&self, now: i64) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM announcements WHERE expires <= ?")
-            .bind(now)
-            .execute(&self.pool)
-            .await?;
+        let due: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM announcements WHERE expires <= ?)")
+                .bind(now)
+                .fetch_one(&self.pool)
+                .await?;
+        if due {
+            sqlx::query("DELETE FROM announcements WHERE expires <= ?")
+                .bind(now)
+                .execute(&self.pool)
+                .await?;
+        }
         Ok(())
     }
 }
@@ -748,6 +928,185 @@ mod tests {
             voice_hours,
             voice_count,
         }
+    }
+
+    // Single connection, so total_changes tracks even repeated updates.
+    async fn writes(db: &Db) -> anyhow::Result<(usize, i64)> {
+        let rows = sqlx::query_scalar("SELECT total_changes()")
+            .fetch_one(&db.pool)
+            .await?;
+        Ok((db.writers.load(std::sync::atomic::Ordering::Relaxed), rows))
+    }
+
+    // Look at actual storage. A history or playback request applies its
+    // own limits and could hide a missed deletion.
+    async fn sequences(db: &Db, room: &str) -> anyhow::Result<Vec<i64>> {
+        Ok(
+            sqlx::query_scalar("SELECT seq FROM room_items WHERE room=? ORDER BY seq")
+                .bind(room)
+                .fetch_all(&db.pool)
+                .await?,
+        )
+    }
+
+    fn recording(room: &str, at: i64) -> NewTurn<'_> {
+        NewTurn {
+            room,
+            owner: None,
+            at,
+            note: b"note",
+            frames: &[],
+            epoch: 0,
+            millis: 800,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_due_rooms_take_a_writer_for_both_kinds() -> anyhow::Result<()> {
+        let db = Db::open_in_memory().await?;
+        let now = 1_000_000;
+        let limits = keep(1, 2, 1, 2);
+        for i in 0..2 {
+            db.store_text("r", None, now - 86_400 + i, 0, b"text")
+                .await?;
+            db.store_turn(recording("r", now - 3600 + i)).await?;
+        }
+        let (writers, rows) = writes(&db).await?;
+        // Even a DELETE that matches no rows fails under query_only.
+        sqlx::query("PRAGMA query_only=ON")
+            .execute(&db.pool)
+            .await?;
+        db.prune_room("r", limits, now).await?;
+        db.prune_room("empty", Retention::NONE, now).await?;
+        sqlx::query("PRAGMA query_only=OFF")
+            .execute(&db.pool)
+            .await?;
+        assert_eq!(writes(&db).await?, (writers, rows));
+        assert_eq!(sequences(&db, "r").await?, [1, 2, 3, 4]);
+        db.prune_room("r", limits, now + 1).await?;
+        assert_eq!(writes(&db).await?, (writers + 1, rows + 2));
+        assert_eq!(sequences(&db, "r").await?, [3, 4]);
+        db.prune_room("r", Retention::NONE, now + 1).await?;
+        db.prune_room("r", Retention::NONE, now + 1).await?;
+        assert_eq!(writes(&db).await?, (writers + 2, rows + 4));
+        assert!(sequences(&db, "r").await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_follower_trims_the_delivered_kind_in_one_write() -> anyhow::Result<()> {
+        let db = Db::open_in_memory().await?;
+        let room = "r@example.org";
+        let limit = Window {
+            since: 100,
+            count: 1,
+        };
+        db.store_turn(recording(room, 98)).await?;
+        db.store_turn(recording(room, 99)).await?;
+        let (writers, rows) = writes(&db).await?;
+        assert_eq!(
+            db.store_hub_text(room, 8, 100, 0, b"one", limit).await?,
+            Some(3)
+        );
+        assert_eq!(
+            db.store_hub_text(room, 8, 100, 0, b"one", limit).await?,
+            Some(3)
+        );
+        assert_eq!(writes(&db).await?, (writers + 1, rows + 2));
+        assert_eq!(
+            db.store_hub_text(room, 9, 101, 0, b"two", limit).await?,
+            Some(4)
+        );
+        assert_eq!(writes(&db).await?, (writers + 2, rows + 5));
+        assert_eq!(sequences(&db, room).await?, [1, 2, 4]);
+        assert_eq!(db.seq_of_hub_item(room, 8).await?, None);
+        assert_eq!(db.seq_of_hub_item(room, 9).await?, Some(4));
+        let turn = db
+            .store_hub_turn(10, recording(room, 102), limit)
+            .await?
+            .unwrap();
+        assert_eq!(turn.seq, 5);
+        assert!(
+            db.store_hub_turn(10, recording(room, 102), limit)
+                .await?
+                .is_none()
+        );
+        assert_eq!(writes(&db).await?, (writers + 3, rows + 9));
+        assert_eq!(sequences(&db, room).await?, [4, 5]);
+        assert_eq!(db.seq_of_hub_item(room, 10).await?, Some(5));
+        // A delayed item can expire despite having the newest sequence.
+        // Apply count and age to the same set before removing either.
+        db.store_hub_text(room, 11, 99, 0, b"late", limit).await?;
+        assert_eq!(sequences(&db, room).await?, [5]);
+        assert_eq!(db.seq_of_hub_item(room, 11).await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_trim_restores_the_number_and_hub_mapping() -> anyhow::Result<()> {
+        let db = Db::open_in_memory().await?;
+        let room = "r@example.org";
+        let limit = Window { since: 0, count: 1 };
+        db.store_hub_text(room, 7, 1, 0, b"one", limit).await?;
+        sqlx::query(
+            "CREATE TRIGGER fail_trim BEFORE DELETE ON room_items
+                     BEGIN SELECT RAISE(ABORT,'failed trim'); END",
+        )
+        .execute(&db.pool)
+        .await?;
+        let error = db
+            .store_hub_text(room, 7, 2, 0, b"two", limit)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("failed trim"));
+        assert_eq!(db.last_seq(room).await?, 1);
+        assert_eq!(db.seq_of_hub_item(room, 7).await?, Some(1));
+        assert_eq!(sequences(&db, room).await?, [1]);
+        sqlx::query("DROP TRIGGER fail_trim")
+            .execute(&db.pool)
+            .await?;
+        assert_eq!(
+            db.store_hub_text(room, 7, 2, 0, b"two", limit).await?,
+            Some(2)
+        );
+        assert_eq!(db.seq_of_hub_item(room, 7).await?, Some(2));
+        assert_eq!(sequences(&db, room).await?, [2]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_deliveries_share_one_item_and_one_voice_notice() -> anyhow::Result<()> {
+        let db = Db::open_in_memory().await?;
+        let room = "r@example.org";
+        let limit = Window { since: 0, count: 2 };
+        let text = || db.store_hub_text(room, 1, 10, 0, b"text", limit);
+        let (first, retry) = tokio::try_join!(text(), text())?;
+        assert_eq!((first, retry), (Some(1), Some(1)));
+        let voice = || db.store_hub_turn(2, recording(room, 11), limit);
+        let (first, retry) = tokio::try_join!(voice(), voice())?;
+        assert_ne!(first.is_some(), retry.is_some());
+        assert_eq!(first.or(retry).unwrap().seq, 2);
+        assert_eq!(sequences(&db, room).await?, [1, 2]);
+        assert_eq!(db.seq_of_hub_item(room, 2).await?, Some(2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_sweep_returns_freed_pages_and_skips_an_empty_freelist() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Db::open_with_backup(&dir.path().join("history.db"), 1, false).await?;
+        let seq = db.store_text("r", None, 10, 0, &[0; 65536]).await?.unwrap();
+        assert!(db.remove_item("r", seq).await?);
+        let free = || sqlx::query_scalar::<_, i64>("PRAGMA freelist_count").fetch_one(&db.pool);
+        assert!(free().await? > 0);
+        db.vacuum_freed().await?;
+        assert_eq!(free().await?, 0);
+        sqlx::query("PRAGMA query_only=ON")
+            .execute(&db.pool)
+            .await?;
+        db.vacuum_freed().await?;
+        db.close().await;
+        Ok(())
     }
 
     #[tokio::test]
@@ -893,6 +1252,15 @@ mod tests {
         assert_eq!(waiting.len(), 2);
         db.set_seen_announcement(kim, one).await.unwrap();
         assert_eq!(db.announcements_after(one, 40).await.unwrap()[0].0, two);
+        sqlx::query("PRAGMA query_only=ON")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.sweep_announcements(49).await.unwrap();
+        sqlx::query("PRAGMA query_only=OFF")
+            .execute(&db.pool)
+            .await
+            .unwrap();
         // Expired ones are not given, and are swept.
         assert!(db.announcements_after(one, 60).await.unwrap().is_empty());
         db.sweep_announcements(60).await.unwrap();

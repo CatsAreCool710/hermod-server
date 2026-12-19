@@ -1,6 +1,6 @@
 //! Count database work independently of the time spent waiting for it.
 use super::*;
-use crate::db::Permit;
+use crate::db::{Permit, Window};
 use hermod_proto::due::Due;
 
 async fn sender(db: &Db, room: &str, member: &Member) -> anyhow::Result<Permit> {
@@ -49,6 +49,7 @@ async fn activity_takes_one_writer_per_interval_and_shares_the_text_writer() -> 
     assert!(!db.request_refresh(&r, Some(1), 220, 60).await?);
     assert_eq!(db.dues(&r).await?, [(1, Due::Refresh)]);
     let epoch = db.room_epoch(&r).await?.unwrap();
+    let two = Window { since: 0, count: 2 };
     // A failed item insert must roll back the mark and its sequence.
     sqlx::query(
         "CREATE TRIGGER fail_item BEFORE INSERT ON room_items
@@ -57,7 +58,7 @@ async fn activity_takes_one_writer_per_interval_and_shares_the_text_writer() -> 
     .execute(&db.pool)
     .await?;
     let error = db
-        .store_message(&bo, None, 221, epoch, b"sealed")
+        .store_message(&bo, None, 221, epoch, b"sealed", two)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("failed item"));
@@ -67,16 +68,57 @@ async fn activity_takes_one_writer_per_interval_and_shares_the_text_writer() -> 
     assert!(db.refreshes_due(280, 60).await?.is_empty());
     let (writers, rows) = counts(db).await?;
     assert_eq!(
-        db.store_message(&bo, None, 221, epoch, b"sealed").await?,
+        db.store_message(&bo, None, 221, epoch, b"sealed", two)
+            .await?,
         Some(1)
     );
     // One sequence, one item, one mark. The next item needs only two.
     assert_eq!(counts(db).await?, (writers + 1, rows + 3));
     assert_eq!(
-        db.store_message(&kim, None, 222, epoch, b"second").await?,
+        db.store_message(&kim, None, 222, epoch, b"second", two)
+            .await?,
         Some(2)
     );
     assert_eq!(counts(db).await?, (writers + 2, rows + 5));
+    // Above the limit, the same writer also removes the oldest text.
+    assert_eq!(
+        db.store_message(&bo, None, 223, epoch, b"third", two)
+            .await?,
+        Some(3)
+    );
+    assert_eq!(counts(db).await?, (writers + 3, rows + 8));
+    let frames = [vec![7; 24]];
+    let record = |at| crate::db::NewTurn {
+        room: &r,
+        owner: None,
+        at,
+        note: b"note",
+        frames: &frames,
+        epoch,
+        millis: 1000,
+    };
+    let one = Window { since: 0, count: 1 };
+    assert_eq!(
+        db.store_turn_from(record(224), &kim, one)
+            .await?
+            .unwrap()
+            .seq,
+        4
+    );
+    assert_eq!(
+        db.store_turn_from(record(225), &bo, one)
+            .await?
+            .unwrap()
+            .seq,
+        5
+    );
+    assert_eq!(counts(db).await?, (writers + 5, rows + 13));
+    let stored: Vec<i64> =
+        sqlx::query_scalar("SELECT seq FROM room_items WHERE room=? ORDER BY seq")
+            .bind(&r)
+            .fetch_all(&db.pool)
+            .await?;
+    assert_eq!(stored, [2, 3, 5]);
     assert_eq!(db.refreshes_due(280, 60).await?, [(r, Some(1))]);
     Ok(())
 }
@@ -232,7 +274,15 @@ async fn activity_cannot_follow_a_move_or_name_reuse() -> anyhow::Result<()> {
     assert!(!Db::mark_activity(&mut tx, &old, 100).await?);
     tx.commit().await?;
     assert_eq!(
-        db.store_message(&old, None, 100, at.epoch, b"late").await?,
+        db.store_message(
+            &old,
+            None,
+            100,
+            at.epoch,
+            b"late",
+            Window::text(hermod_proto::Retention::ANY, 100)
+        )
+        .await?,
         None
     );
     // A queued recording may have the same epoch as the new group.
@@ -248,7 +298,8 @@ async fn activity_cannot_follow_a_move_or_name_reuse() -> anyhow::Result<()> {
                 epoch: old.epoch(),
                 millis: 1000,
             },
-            Some(&old)
+            &old,
+            Window::voice(hermod_proto::Retention::ANY, 100)
         )
         .await?
         .is_none()

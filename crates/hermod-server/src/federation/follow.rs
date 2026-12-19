@@ -2672,12 +2672,16 @@ async fn take(
             // Kept only if the hub keeps it, so that a deletion there
             // always reaches the copy here.
             let own = if seq != 0 && retention.keeps_text() {
-                let own = db
-                    .store_hub_text(&key, seq, at, item.epoch, &item.data)
-                    .await?
-                    .unwrap_or(0);
-                db.prune_room(&key, retention, now()).await?;
-                own
+                db.store_hub_text(
+                    &key,
+                    seq,
+                    at,
+                    item.epoch,
+                    &item.data,
+                    Window::text(retention, now()),
+                )
+                .await?
+                .unwrap_or(0)
             } else {
                 0
             };
@@ -2755,8 +2759,10 @@ async fn take(
                 epoch,
                 millis,
             };
-            if let Some(turn) = db.store_hub_turn(seq, turn).await? {
-                db.prune_room(&key, retention, now()).await?;
+            if let Some(turn) = db
+                .store_hub_turn(seq, turn, Window::voice(retention, now()))
+                .await?
+            {
                 tell(RoomEvent::TurnStored { room, turn });
             }
         }
