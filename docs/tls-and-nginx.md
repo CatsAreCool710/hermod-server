@@ -173,6 +173,12 @@ a CDN keep it longer.
 
 ### The people's domain
 
+Always pass `/.well-known/hermod` on to the server; never serve a copy of
+it as a file. The document changes while the server runs: its signing
+keys, its QUIC certificate, its name, who can sign up and what it says
+about itself. A copy goes stale without warning, and the apps and other
+servers then refuse the server or show old information.
+
 When `example.org` already has a website on the same machine, add this one
 location to its server block:
 
@@ -184,24 +190,8 @@ location = /.well-known/hermod {
 }
 ```
 
-If `example.org` is on another machine, serve the document there as a
-file instead. Copy what your server answers, on the server's machine:
-
-```sh
-curl -H 'Host: hermod.example.org' http://127.0.0.1:7373/.well-known/hermod
-```
-
-Serve that text at `/.well-known/hermod` with `default_type
-application/json` and `Access-Control-Allow-Origin "*"`. A copy must be
-updated by hand whenever the server's answer changes: a new protocol
-version, the QUIC settings, the server's own certificate, the server's
-name or who can sign up. The proxied document never needs this, so use it
-where you can.
-
-A server with federation on cannot use a copy. Its document lists its
-signing keys, which change, and other servers refuse requests signed
-with a key the document does not list. Pass the address on to the server
-instead:
+If `example.org` is on another machine, pass the address on to the
+server's host over HTTPS:
 
 ```nginx
 location = /.well-known/hermod {
