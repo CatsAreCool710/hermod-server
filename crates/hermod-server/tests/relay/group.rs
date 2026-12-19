@@ -1876,6 +1876,7 @@ async fn talk_and_join(limit_first: bool) -> anyhow::Result<()> {
         "Sending is paused until the room's devices finish updating its keys."
     };
     let ended = RoomEvent::TalkEnded {
+        tail: hermod_proto::voice::TalkTail::Cut,
         room: p.key.id(),
         stream,
         reason: Some(reason.into()),

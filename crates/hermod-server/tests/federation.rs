@@ -2691,6 +2691,7 @@ async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
         &to_sam(RoomEvent::TalkEnded {
             room: room.clone(),
             stream: 6,
+            tail: hermod_proto::voice::TalkTail::FinalSeq(2),
             reason: None,
         }),
     )
@@ -2731,6 +2732,7 @@ async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
         &to_sam(RoomEvent::TalkEnded {
             room: room.clone(),
             stream: 5,
+            tail: hermod_proto::voice::TalkTail::Cut,
             reason: None,
         }),
     )

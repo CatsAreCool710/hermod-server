@@ -386,7 +386,7 @@ async fn no_due_is_carried_during_a_talk() -> anyhow::Result<()> {
     assert!(dues(&mut kim_rx).is_empty());
     assert!(dues(&mut bo_rx).is_empty());
 
-    state.rooms.lock().talk_end(kim, None);
+    state.rooms.lock().talk_end(kim, crate::rooms::End::Release);
     retry(&state, Instant::now()).await.unwrap();
     assert_eq!(dues(&mut kim_rx), [(due, true)]);
     Ok(())

@@ -26,6 +26,7 @@ use hermod_proto::federation::{
 };
 use hermod_proto::keys::RoomKind;
 use hermod_proto::moderation::{PacketLength, VoiceQuality};
+use hermod_proto::voice::{PacketWindow, TAIL_WAIT, TalkTail};
 use hermod_proto::{
     AudioDown, AudioUp, LookupProblem, MAX_FRAME, MAX_HISTORY_BATCH, MAX_HISTORY_ITEM, MAX_MESSAGE,
     MAX_NOTE, MAX_STORED_TURN, REMOTE_PROOF_SECONDS, RoomEvent, RoomRequest, valid_room,
@@ -150,6 +151,51 @@ struct Talking {
     /// The frames of the turn sent on the hub's voice link, for the
     /// hub to wait for when the turn ends ([`LinkFrame::TalkEnd`]).
     sent: u32,
+    local_packets: PacketWindow,
+    theirs: u32,
+}
+
+/// The mapping survives the end for duplicate notices. Neither a
+/// duplicate nor a late datagram can renew its deadline.
+#[derive(Default)]
+struct Receipt {
+    packets: PacketWindow,
+    local: Option<TalkTail>,
+    ended: Option<(Instant, TalkTail)>,
+    listeners: HashSet<RoomConnId>,
+}
+
+impl Receipt {
+    fn end(&mut self, tail: TalkTail, now: Instant) -> TalkTail {
+        let result = if tail == TalkTail::Cut {
+            TalkTail::Cut
+        } else {
+            self.local.unwrap_or(tail)
+        };
+        let entry = self.ended.get_or_insert((now, result));
+        if result == TalkTail::Cut {
+            entry.1 = TalkTail::Cut;
+        }
+        let result = entry.1;
+        if !self.waiting(now) {
+            self.listeners.clear();
+        }
+        result
+    }
+
+    fn waiting(&self, now: Instant) -> bool {
+        matches!(self.ended, Some((at, TalkTail::FinalSeq(last)))
+            if self.local.is_none() && now.saturating_duration_since(at) < TAIL_WAIT
+            && !self.packets.complete(last) && !self.listeners.is_empty())
+    }
+
+    fn accepts(&self, seq: u32, now: Instant) -> bool {
+        match self.ended {
+            None => true,
+            Some((_, TalkTail::FinalSeq(last))) => seq <= last && self.waiting(now),
+            _ => false,
+        }
+    }
 }
 
 /// A talk turn going on in a room another server hosts.
@@ -158,8 +204,7 @@ struct Stream {
     own: u32,
     /// The room, by the name it is filed under here.
     key: String,
-    /// When the hub said it ended.
-    ended: Option<Instant>,
+    receipt: Receipt,
     /// What one talking device may send there, and no more.
     limit: crate::throttle::TalkLimit,
 }
@@ -228,17 +273,19 @@ impl Following {
     /// Passes a frame of a turn the hub started to this server's
     /// devices that have its room open, under this server's number for
     /// the turn.
-    fn pass_audio(&self, state: &AppState, hub: &str, down: AudioDown) {
+    fn pass_audio(&mut self, state: &AppState, hub: &str, down: AudioDown) {
         let Some(stream) = self
             .links
-            .get(hub)
-            .and_then(|link| link.streams.get(&down.stream))
+            .get_mut(hub)
+            .and_then(|link| link.streams.get_mut(&down.stream))
         else {
             return;
         };
-        if stream.ended.is_some() || !stream.limit.fits(down.payload.len()) {
+        let now = Instant::now();
+        if !stream.receipt.accepts(down.seq, now) || !stream.limit.fits(down.payload.len()) {
             return;
         }
+        stream.receipt.packets.record(down.seq);
         let frame = AudioDown {
             stream: stream.own,
             seq: down.seq,
@@ -249,8 +296,13 @@ impl Following {
         if let Some(conns) = self.rooms.get(&stream.key) {
             let rooms = state.rooms.lock();
             for conn in conns {
-                rooms.send_audio(*conn, &frame);
+                if stream.receipt.ended.is_none() || stream.receipt.listeners.contains(conn) {
+                    rooms.send_audio(*conn, &frame);
+                }
             }
+        }
+        if stream.receipt.ended.is_some() && !stream.receipt.waiting(now) {
+            stream.receipt.listeners.clear();
         }
     }
 
@@ -309,6 +361,9 @@ impl Following {
             }
         }
         if let Some(link) = self.links.get_mut(hub) {
+            for stream in link.streams.values_mut().filter(|s| s.key == key) {
+                stream.receipt.listeners.remove(&conn);
+            }
             link.open.remove(&(conn, room.to_string()));
             link.opening.remove(&(conn, room.to_string()));
             link.went_idle();
@@ -321,16 +376,26 @@ impl Following {
     /// rooms open here.
     fn own_stream(&mut self, state: &AppState, hub: &str, theirs: u32, key: String) -> Option<u32> {
         let link = self.links.get_mut(hub)?;
-        link.streams
-            .retain(|_, s| s.ended.is_none_or(|at| at.elapsed() < ENDED_KEPT));
-        if let Some(stream) = link.streams.get_mut(&theirs) {
-            stream.ended = None;
-            return Some(stream.own);
+        link.streams.retain(|_, s| {
+            s.receipt
+                .ended
+                .is_none_or(|(at, _)| at.elapsed() < ENDED_KEPT)
+        });
+        if let Some(stream) = link.streams.get(&theirs) {
+            return (stream.key == key && stream.receipt.ended.is_none()).then_some(stream.own);
+        }
+        // A new turn supersedes any remaining tail in this room.
+        for old in link.streams.values_mut().filter(|s| s.key == key) {
+            old.receipt.listeners.clear();
         }
         // Those that ended are not counted against it, while there are
         // not too many of them either.
         let most = link.open.len() + SPARE_STREAMS;
-        let going = link.streams.values().filter(|s| s.ended.is_none()).count();
+        let going = link
+            .streams
+            .values()
+            .filter(|s| s.receipt.ended.is_none())
+            .count();
         if going >= most || link.streams.len() >= most * 4 {
             return None;
         }
@@ -341,7 +406,7 @@ impl Following {
             Stream {
                 own,
                 key,
-                ended: None,
+                receipt: Receipt::default(),
                 limit: crate::throttle::talk_limit(highest, shortest),
             },
         );
@@ -766,7 +831,10 @@ pub(crate) async fn route(
                 // comes later is not taken.
                 let asked = following.asked.remove(&conn);
                 if let Some(talk) = following.talking.remove(&conn) {
-                    if let Some(link) = following.links.get(&talk.hub) {
+                    if let Some(link) = following.links.get_mut(&talk.hub) {
+                        if let Some(stream) = link.streams.get_mut(&talk.theirs) {
+                            stream.receipt.local = Some(talk.local_packets.release());
+                        }
                         link.send(&LinkFrame::TalkEnd {
                             conn,
                             frames: talk.sent,
@@ -1309,6 +1377,18 @@ async fn for_hub(
 }
 
 impl Federation {
+    /// A replacement voice link cannot deliver the previous link's tail.
+    pub(super) fn reset_voice(&self, hub: &str) {
+        if let Some(link) = self.follow.state.lock().links.get_mut(hub) {
+            link.early.clear();
+            for stream in link.streams.values_mut() {
+                if stream.receipt.ended.is_some() {
+                    stream.receipt.listeners.clear();
+                }
+            }
+        }
+    }
+
     /// A device's connection closed: the hubs it had rooms at are told,
     /// and nothing more is passed to it.
     pub(crate) fn left(&self, conn: RoomConnId) {
@@ -1329,6 +1409,9 @@ impl Federation {
             }
         }
         for link in following.links.values_mut() {
+            for stream in link.streams.values_mut() {
+                stream.receipt.listeners.remove(&conn);
+            }
             link.open.retain(|(c, _)| *c != conn);
             link.opening.retain(|(c, _), _| *c != conn);
             link.waiting.retain(|(c, _)| *c != conn);
@@ -1440,8 +1523,11 @@ impl Federation {
                 rooms.send_audio(*other, &frame);
             }
         }
-        if sent && let Some(talk) = following.talking.get_mut(&conn) {
-            talk.sent = talk.sent.saturating_add(1);
+        if let Some(talk) = following.talking.get_mut(&conn) {
+            talk.local_packets.record(up.seq);
+            if sent {
+                talk.sent = talk.sent.saturating_add(1);
+            }
         }
         true
     }
@@ -2199,8 +2285,8 @@ async fn pass_event(
                         else {
                             return Ok(());
                         };
+                        granted = Some((key, *stream));
                         *stream = own;
-                        granted = Some(key);
                     }
                     RoomEvent::TalkStarted { room, stream, .. } => {
                         let key = hub_key(room, hub);
@@ -2221,7 +2307,9 @@ async fn pass_event(
                             *limits = (*quality, *packet_ms);
                         }
                     }
-                    RoomEvent::TalkEnded { stream, .. } => {
+                    RoomEvent::TalkEnded {
+                        room, stream, tail, ..
+                    } => {
                         // Kept a while: the one who talked may be told
                         // after the others.
                         let Some(ended) = following
@@ -2231,7 +2319,10 @@ async fn pass_event(
                         else {
                             return Ok(());
                         };
-                        ended.ended.get_or_insert_with(Instant::now);
+                        if ended.key != hub_key(room, hub) {
+                            return Ok(());
+                        }
+                        *tail = ended.receipt.end(*tail, Instant::now());
                         let own = ended.own;
                         following
                             .talking
@@ -2271,7 +2362,17 @@ async fn pass_event(
                             following.asked.remove(&conn);
                         }
                     }
-                    if let (Some(key), RoomEvent::TalkGranted { stream, .. }) = (&granted, &event) {
+                    if let Some(theirs) = started
+                        && let Some(mapping) = following
+                            .links
+                            .get_mut(hub)
+                            .and_then(|l| l.streams.get_mut(&theirs))
+                    {
+                        mapping.receipt.listeners.insert(conn);
+                    }
+                    if let (Some((key, theirs)), RoomEvent::TalkGranted { stream, .. }) =
+                        (&granted, &event)
+                    {
                         // The floor is this connection's only if it
                         // asked this hub for it, in this room, and has
                         // no answer yet. A grant nobody asked for would
@@ -2301,6 +2402,8 @@ async fn pass_event(
                                 stream: *stream,
                                 limit,
                                 sent: 0,
+                                local_packets: PacketWindow::default(),
+                                theirs: *theirs,
                             },
                         );
                     }
@@ -2706,4 +2809,58 @@ async fn take(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+
+    #[test]
+    fn a_remote_end_waits_once_for_only_its_remaining_listeners() {
+        let mut r = Receipt::default();
+        r.listeners.extend([1, 2]);
+        for n in [0, 2] {
+            r.packets.record(n);
+        }
+        let now = Instant::now();
+        let end = TalkTail::FinalSeq(2);
+        assert_eq!(r.end(end, now), end);
+        assert!(!r.accepts(3, now));
+        r.listeners.remove(&2);
+        assert!(r.accepts(1, now + Duration::from_millis(59)));
+        assert_eq!(
+            r.end(TalkTail::FinalSeq(9), now + Duration::from_millis(59)),
+            end
+        );
+        assert!(!r.accepts(1, now + TAIL_WAIT));
+        assert_eq!(r.listeners, HashSet::from([1]));
+        r.packets.record(1);
+        assert!(!r.waiting(now));
+    }
+
+    #[test]
+    fn local_listeners_get_the_local_maximum_and_a_cut_always_wins() {
+        let mut local = PacketWindow::default();
+        for n in [0, 3, 1] {
+            local.record(n);
+        }
+        let now = Instant::now();
+        for host in [TalkTail::Empty, TalkTail::FinalSeq(1)] {
+            let mut r = Receipt {
+                local: Some(local.release()),
+                ..Default::default()
+            };
+            r.listeners.insert(1);
+            assert_eq!(r.end(host, now), TalkTail::FinalSeq(3));
+            assert!(!r.waiting(now));
+            assert_eq!(r.end(TalkTail::Cut, now), TalkTail::Cut);
+            assert_eq!(r.end(host, now), TalkTail::Cut);
+        }
+        let mut r = Receipt::default();
+        r.listeners.insert(1);
+        r.end(TalkTail::FinalSeq(0), now);
+        assert!(r.accepts(0, now));
+        r.end(TalkTail::Cut, now);
+        assert!(!r.accepts(0, now));
+    }
 }

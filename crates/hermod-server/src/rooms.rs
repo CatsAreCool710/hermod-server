@@ -31,6 +31,11 @@ use crate::hub::{OutTx, Outbound};
 
 pub type RoomConnId = u64;
 
+pub(crate) enum End<'a> {
+    Release,
+    Cut(Option<&'a str>),
+}
+
 /// Most rooms one connection may have open.
 pub(crate) const MAX_OPEN_ROOMS: usize = 500;
 /// The longest a signed roster of a channel's admins may be.
@@ -135,6 +140,7 @@ struct RoomConn {
     voice_limit: Option<Arc<crate::throttle::TalkLimit>>,
     /// How its talk's sound has passed through, for the log.
     voice_timing: VoiceTiming,
+    voice_packets: hermod_proto::voice::PacketWindow,
     /// When the server last cut this connection's turn for its length.
     cut_at: Option<Instant>,
     /// The account is invisible: the room's other connections are not
@@ -408,6 +414,7 @@ impl Rooms {
                 talk: None,
                 voice_limit: None,
                 voice_timing: VoiceTiming::default(),
+                voice_packets: Default::default(),
                 cut_at: None,
                 hidden: false,
                 keeps: HashMap::new(),
@@ -580,7 +587,7 @@ impl Rooms {
     }
 
     pub fn disconnect(&mut self, conn: RoomConnId) {
-        self.talk_end(conn, None);
+        self.talk_end(conn, End::Cut(None));
         let Some(c) = self.conns.remove(&conn) else {
             return;
         };
@@ -784,7 +791,7 @@ impl Rooms {
             .and_then(|c| c.talk.as_ref())
             .is_some_and(|(r, _, _)| r == room)
         {
-            self.talk_end(conn, None);
+            self.talk_end(conn, End::Cut(None));
         }
         let hidden = self.is_hidden(conn);
         if let Some(c) = self.conns.get_mut(&conn) {
@@ -899,7 +906,7 @@ impl Rooms {
             .and_then(|l| l.talker.as_ref())
             .map(|t| t.0);
         if let Some(talker) = talker {
-            self.talk_end(talker, Some("the channel changed its key"));
+            self.talk_end(talker, End::Cut(Some("the channel changed its key")));
         }
         let Some(live) = self.rooms.get_mut(room) else {
             return;
@@ -984,7 +991,10 @@ impl Rooms {
         if let Some(talker) = talker
             && self.listens_only(room, talker)
         {
-            self.talk_end(talker, Some("you are a Listener in this channel now"));
+            self.talk_end(
+                talker,
+                End::Cut(Some("you are a Listener in this channel now")),
+            );
         }
     }
 
@@ -1550,7 +1560,7 @@ impl Rooms {
                 );
                 return None;
             }
-            self.talk_end(holder, Some("channel staff interrupted you"));
+            self.talk_end(holder, End::Cut(Some("channel staff interrupted you")));
         }
         let live = self.rooms.get_mut(room)?;
         if let Some((_, _, holder_note)) = &live.talker {
@@ -1576,6 +1586,7 @@ impl Rooms {
         c.talk = Some((room.to_string(), stream, Instant::now()));
         c.voice_limit = limit;
         c.voice_timing = VoiceTiming::default();
+        c.voice_packets = Default::default();
         self.send(
             conn,
             &RoomEvent::TalkGranted {
@@ -1596,9 +1607,8 @@ impl Rooms {
         Some(listening)
     }
 
-    /// Ends `conn`'s talk turn if it has one. With a `reason`, the server
-    /// ended it, and the talker is told too.
-    pub fn talk_end(&mut self, conn: RoomConnId, reason: Option<&str>) {
+    /// Only a release while still authorized lets listeners drain audio.
+    pub(crate) fn talk_end(&mut self, conn: RoomConnId, end: End<'_>) {
         let Some(c) = self.conns.get_mut(&conn) else {
             return;
         };
@@ -1606,20 +1616,29 @@ impl Rooms {
             return;
         };
         std::mem::take(&mut c.voice_timing).log(stream);
+        let reason = match end {
+            End::Release => None,
+            End::Cut(reason) => reason,
+        };
+        let mut tail = hermod_proto::voice::TalkTail::Cut;
         if let Some(live) = self.rooms.get_mut(&room)
             && live.talker.as_ref().is_some_and(|(c, _, _)| *c == conn)
         {
             live.talker = None;
             // A release may arrive between expiry and the next timer tick.
-            let permit = live.permit.take();
+            let permit = live.permit.take().filter(|p| p.recordable(history::now()));
+            if matches!(end, End::Release) && permit.is_some() {
+                tail = c.voice_packets.release();
+            }
             if let Some(recording) = live.recording.take().filter(Recording::worth_keeping)
-                && let Some(permit) = permit.filter(|p| p.recordable(history::now()))
+                && let Some(permit) = permit
                 && let Some(recorder) = &self.recorder
             {
                 crate::history::queue_recording(recorder, recording, permit);
             }
         }
         let event = RoomEvent::TalkEnded {
+            tail,
             room: room.clone(),
             stream,
             reason: reason.map(str::to_string),
@@ -1654,7 +1673,7 @@ impl Rooms {
                     return;
                 }
             }
-            self.talk_end(conn, Some(PAUSED));
+            self.talk_end(conn, End::Cut(Some(PAUSED)));
         }
     }
 
@@ -1717,12 +1736,12 @@ impl Rooms {
             }
         }
         if let Some(c) = self.conns.get_mut(&conn) {
+            c.voice_packets.record(up.seq);
             c.voice_timing.passed(read, bytes);
         }
     }
 
-    /// Ends every talk turn in progress as if its talker had let go: the
-    /// server is stopping.
+    /// Cut every live turn when the server stops.
     pub fn end_talks(&mut self) {
         let talking: Vec<RoomConnId> = self
             .conns
@@ -1731,7 +1750,7 @@ impl Rooms {
             .map(|(id, _)| *id)
             .collect();
         for conn in talking {
-            self.talk_end(conn, None);
+            self.talk_end(conn, End::Cut(None));
         }
     }
 
@@ -1753,7 +1772,7 @@ impl Rooms {
             .map(|(id, _)| *id)
             .collect();
         for conn in expired {
-            self.talk_end(conn, Some("talk time limit reached"));
+            self.talk_end(conn, End::Cut(Some("talk time limit reached")));
             if let Some(c) = self.conns.get_mut(&conn) {
                 c.cut_at = Some(Instant::now());
             }
@@ -1782,7 +1801,7 @@ impl Rooms {
             })
             .collect();
         for conn in stopped {
-            self.talk_end(conn, Some(PAUSED));
+            self.talk_end(conn, End::Cut(Some(PAUSED)));
         }
     }
 }
@@ -4088,7 +4107,7 @@ async fn handle_inner(
                 tokio::spawn(crate::push::talk(state.clone(), room, listening));
             }
         }
-        RoomRequest::TalkEnd => state.rooms.lock().talk_end(conn, None),
+        RoomRequest::TalkEnd => state.rooms.lock().talk_end(conn, End::Release),
         RoomRequest::DueRefused { room, id, reason } => {
             if open(&room) {
                 crate::dues::refused(state, conn, &room, id, reason).await?;

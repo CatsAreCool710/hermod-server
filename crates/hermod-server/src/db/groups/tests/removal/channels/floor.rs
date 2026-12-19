@@ -55,7 +55,7 @@ async fn the_floor_and_recording_share_the_checked_epoch_and_admission() -> anyh
         .encode();
         rooms.audio(conn, &packet, Instant::now());
         let saved = rooms.take_recording(&r).unwrap();
-        rooms.talk_end(conn, None);
+        rooms.talk_end(conn, rooms::End::Release);
         saved
     };
     assert_eq!(permit.epoch(), at.epoch);

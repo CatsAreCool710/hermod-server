@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Send the final room packet number immediately on release. Upgrade all servers and apps together. Only Echo playback keeps its own datagram delay.
+
 - Use the epoch checked for the floor grant when recording voice and verify the same group and device admission before storage.
 
 - Record activity once per key refresh interval and queue the next refresh atomically so a message during delivery still counts.

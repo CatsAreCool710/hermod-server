@@ -894,7 +894,7 @@ pub(crate) async fn write_link<S, M>(
         let msg = tokio::select! {
             out = rx.recv() => match out {
                 Some(Outbound::Text(s)) => text(s),
-                Some(Outbound::Binary(b)) => binary(b),
+                Some(Outbound::Binary(b) | Outbound::EchoLast(b, _)) => binary(b),
                 Some(Outbound::Close | Outbound::GoingAway) | None => break,
             },
             _ = tick.tick() => ping(),

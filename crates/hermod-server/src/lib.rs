@@ -802,25 +802,32 @@ async fn play_echo(
     // As it came: the gaps between frames are how long each plays.
     let start = tokio::time::Instant::now();
     let first = frames.first().map(|(_, _, at)| *at);
-    for (seq, payload, at) in frames {
+    let last = frames.len().saturating_sub(1);
+    for (index, (seq, payload, at)) in frames.into_iter().enumerate() {
         if let Some(first) = first {
             tokio::time::sleep_until(start + at.saturating_duration_since(first)).await;
         }
         if cancel.load(Ordering::SeqCst) {
             break;
         }
-        if tx
-            .send(Outbound::Binary(
-                AudioDown {
-                    stream,
-                    seq,
-                    payload,
-                }
-                .encode()
-                .into(),
-            ))
-            .is_err()
-        {
+        let bytes = AudioDown {
+            stream,
+            seq,
+            payload,
+        }
+        .encode()
+        .into();
+        if index == last {
+            let (sent, handoff) = tokio::sync::oneshot::channel();
+            if tx.send(Outbound::EchoLast(bytes, sent)).is_err() {
+                return;
+            }
+            // Wait here in this playback only. Room traffic and other
+            // stream messages keep moving on the connection writer.
+            if let Ok(at) = handoff.await {
+                tokio::time::sleep_until(at + hermod_proto::voice::TAIL_WAIT).await;
+            }
+        } else if tx.send(Outbound::Binary(bytes)).is_err() {
             return;
         }
     }
@@ -929,7 +936,7 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
             let msg = tokio::select! {
                 out = rx.recv() => match out {
                     Some(Outbound::Text(s)) => Message::Text(s.into()),
-                    Some(Outbound::Binary(b)) => Message::Binary(b),
+                    Some(Outbound::Binary(b) | Outbound::EchoLast(b, _)) => Message::Binary(b),
                     Some(Outbound::GoingAway) => {
                         going_away = true;
                         break;
