@@ -603,11 +603,13 @@ writes, these lines are commented out.
   conversations one connection may have open at once.
 - `send_queue_mb` (`8` to start with, at most 1,024): megabytes (MiB) that
   may wait to go out to one slow client before it is disconnected. No more
-  than `total_send_queue_mb`. This includes live voice. Up to 64 live
-  packets can wait per connection across all conversations. The server
-  skips live packets that have waited 250 ms and drops the oldest when
-  the packet queue fills. A full byte budget can also drop a live
-  packet. These limits leave stored recordings and Echo intact.
+  than `total_send_queue_mb`. This includes live voice. Each connection
+  can queue 238 live packets across all conversations. That covers one
+  sender's burst of 200 plus 250 ms at 150 packets a second, rounded up.
+  The server sends packets as soon as it can, skips those that have
+  waited 250 ms and drops the oldest when the packet queue fills. A
+  full byte budget can also drop a live packet. These limits leave
+  stored recordings and Echo intact.
 - `total_send_queue_mb` (`256` to start with, at most 1,048,576): megabytes
   (MiB) that may wait to go out to all clients together. Keep it well
   under the service's `MemoryMax`.

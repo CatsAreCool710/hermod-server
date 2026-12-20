@@ -44,10 +44,13 @@ struct Entry {
     message: Outbound,
 }
 
-// At most a quarter second of queueing for live sound, bounded across
-// simultaneous speakers. Echo and stored recordings use ordered delivery.
+// Arrival age and packet count are different bounds. A stall upstream
+// can deliver the entire allowed burst in one turn of the scheduler.
+// Leave room for that burst plus what one sender can add before the
+// oldest packet expires. All speakers still share one listener budget.
 const LIVE_AGE: Duration = Duration::from_millis(250);
-const LIVE_LIMIT: usize = 64;
+const LIVE_LIMIT: usize = crate::throttle::FRAME_BURST as usize
+    + (crate::throttle::FRAMES_PER_SECOND as usize * LIVE_AGE.as_millis() as usize).div_ceil(1000);
 // Give waiting text and history a turn even during continuous speech.
 const BURST: usize = 8;
 
@@ -553,6 +556,59 @@ mod tests {
         frame(&mut rx, BURST as u8);
         text(&mut rx, "second");
         frame(&mut rx, 90);
+        assert_eq!(global.queued(), 0);
+    }
+
+    /// A network burst can reach the relay in one scheduling turn.
+    /// Hold the writer still, with no elapsed time or byte pressure.
+    #[tokio::test(start_paused = true)]
+    async fn a_permitted_voice_burst_reaches_the_listener_from_packet_zero() {
+        use crate::throttle::FRAME_BURST;
+        use hermod_proto::AudioDown;
+
+        for (packets, size) in [(71, 105), (100, 165), (FRAME_BURST, 105)] {
+            let (global, tx, mut rx) = queue();
+            for seq in 0..packets {
+                let frame = AudioDown {
+                    stream: 7,
+                    seq,
+                    payload: vec![0; size],
+                };
+                tx.live(7, frame.encode().into());
+            }
+            drop(tx);
+            for seq in 0..packets {
+                let Some(Outbound::Binary(frame)) = rx.recv().await else {
+                    panic!("missing frame {seq} of {packets}");
+                };
+                let heard = AudioDown::decode(&frame).unwrap();
+                assert_eq!(heard.seq, seq, "burst of {packets} frames");
+                assert_eq!(heard.stream, 7);
+            }
+            assert!(rx.recv().await.is_none());
+            assert_eq!(global.queued(), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fresh_frames_after_the_burst_do_not_displace_its_start() {
+        use crate::throttle::{FRAME_BURST, FRAMES_PER_SECOND};
+
+        let (global, tx, mut rx) = queue();
+        for _ in 0..FRAME_BURST {
+            tx.live(7, Bytes::from_static(&[1]));
+        }
+        // A fifth of a second's new allowance, before anything expires.
+        tokio::time::advance(Duration::from_millis(200)).await;
+        for _ in 0..FRAMES_PER_SECOND / 5 {
+            tx.live(7, Bytes::from_static(&[2]));
+        }
+        for _ in 0..FRAME_BURST {
+            frame(&mut rx, 1);
+        }
+        for _ in 0..FRAMES_PER_SECOND / 5 {
+            frame(&mut rx, 2);
+        }
         assert_eq!(global.queued(), 0);
     }
 
