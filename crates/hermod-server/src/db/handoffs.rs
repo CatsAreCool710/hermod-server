@@ -97,7 +97,7 @@ impl Db {
         let place = permit.admission();
         let admission = serde_json::to_vec(place)?;
         if place.group.room != room
-            || place.admitted != Some(*epoch)
+            || place.admitted != *epoch
             || key.epoch != *epoch
             || key.room != room
             || key.group != place.group.group

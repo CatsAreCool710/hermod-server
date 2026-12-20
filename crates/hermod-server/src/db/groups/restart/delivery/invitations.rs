@@ -48,7 +48,7 @@ pub(in crate::db::groups::restart) async fn save(
     .transpose()?;
     if let Some(latest) = latest {
         for leaf in &live.places {
-            let since = leaf.admitted.unwrap_or_default();
+            let since = leaf.admitted;
             if since > latest {
                 continue;
             }
@@ -196,7 +196,7 @@ async fn before(
     if !live
         .places
         .iter()
-        .any(|p| &p.account == reader && p.admitted.unwrap_or_default() <= at)
+        .any(|p| &p.account == reader && p.admitted <= at)
         || !handshake::retained(row.try_get("accepted")?, now(), at, live.at.epoch, 1)
     {
         return Ok(None);

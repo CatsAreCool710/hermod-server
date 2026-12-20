@@ -422,7 +422,7 @@ itself.
   the members' devices take it out of the conversations it is in, from 30
   to 365. Owners can change this from the apps. The server signs an
   observation for each affected device, measured from the last key
-  renewal or from adoption if the earlier time is unknown. A device
+renewal or the verified admission if it is newer. A device
   carrying the removal must also have evidence for the full interval
   ending when the server signed. It can have learned of the renewal
   later than the server if both records cover all those days.

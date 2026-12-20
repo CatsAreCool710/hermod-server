@@ -39,7 +39,7 @@ leaves the review waiting. Staff cannot override it.
 
 Device-list changes go out through a delivery queue. The host checks
 the signed directory when a device binds. The home records the
-destination before forwarding a group start, adoption, join,
+destination before forwarding a group start, join,
 restart or contact acceptance. It keeps no copy of the group.
 
 Saving the newest list and queuing it for those hosts are one
@@ -751,40 +751,15 @@ channel or moving one to a name cannot take an invite-only channel's
 room, even if both use the same key. The server derives a private id
 from the public authentication key sent with creation.
 
-At first startup after this change, old public channels close. A
-signed move would need the owner's signatures for both rooms and the
-new rules. The server also closes an old private channel if its id
-matches a former public room derived from a name already recorded
-here. It sends the usual notices and keeps the retirement record for
-offline devices. An opaque private id alone cannot reveal a name.
-Later names never trigger this check. Other invite-only channels
-keep their rooms, keys and any directory listings.
-
-A frozen pre-upgrade group cannot supply signed admission links
-for a pending guest removal or an outstanding guest restriction.
-At first startup the host closes those old channels through the
-same notice and retirement path. A completed expiry or a guest
-already kept as a member does not trigger closure. This check
-excludes replacement channels and groups created after the upgrade.
-
-Migration 0035 applies the same rule to pending departures that
-identify only a leaf. It discards old requests to scan for idle
-devices. The server starts measuring inactivity at adoption. It
-no longer stores a list of former members to authorize departures.
+Migration 0003 removes the pre-v4 conversion tables and checks.
+A channel can have no group yet. Its first verified creation starts
+generation one and sets the exact admission epoch for its first member.
+Every later admission also records its epoch.
 An offline device can deliver its signed departure after reconnecting
 if the same account and device still occupy that exact admission.
 
-Migration 0036 also marks frozen channels with outstanding old
-kicks for ordinary retirement. The old request lacks the signed
-staff list at the action and proof of which admissions it covered.
-An old ban counter has no such effect. At adoption the host checks
-the current signed rules against the entire verified tree before it
-allows sending. It records the first observed epoch of each adopted
-device separately from its unknown arrival date. A kick needs evidence
-that the same device already occupied that place at the action.
-
-Migration 0037 removes the old name-indexed closure table and its
-carrier messages. A name lookup cannot establish that a device
+A kick requires evidence that the same device already occupied that
+place at the time of the action. A name lookup cannot establish that a device
 belongs to a closed account. The service stores the home server's
 signed final standing separately for the exact account lifetime.
 Suspension and disabling an account leave that lifetime intact.
@@ -1130,9 +1105,7 @@ join. The joining device seals the signed ticket and acceptance in
 its join note. Group replay keeps the sealed note with that change.
 Later renewals carry no copy of it.
 
-Migration 0044 drops the old commit journal. It has no evidence for
-verified replay. A room awaiting adoption keeps its last sealed head
-until adoption or retirement. The server reads the room's epoch for
+The server reads the room's epoch for
 ordinary checks and serves verified snapshots only to bound devices.
 
 ### Devices on other servers

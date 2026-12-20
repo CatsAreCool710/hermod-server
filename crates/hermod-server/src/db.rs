@@ -2737,7 +2737,7 @@ impl Db {
         Ok(epoch.map(|e| e as u64))
     }
 
-    /// Seed rooms in storage and cutover tests. In production only
+    /// Seed rooms in storage tests. In production only
     /// verified MLS mutations can create a room.
     #[cfg(test)]
     pub(crate) async fn create_room(
@@ -3311,21 +3311,15 @@ impl Db {
         self.sweep_moved_rooms(crate::history::now() - days * 86400)
             .await?;
         if crate::clock::may_delete_by_time() {
-            self.retire_unopened(crate::history::now()).await?;
+            self.sweep_group_evidence(crate::history::now()).await?;
             sqlx::query("DELETE FROM signed_standing WHERE issued<? AND
                 NOT EXISTS(SELECT 1 FROM account_freezes f WHERE f.event=signed_standing.event)
-                AND NOT EXISTS(SELECT 1 FROM identity_retirements r WHERE r.event=signed_standing.event AND (
-                    EXISTS(SELECT 1 FROM group_admissions g WHERE g.lifetime=r.lifetime)
-                    OR (r.historical AND (EXISTS(SELECT 1 FROM room_generations WHERE phase='awaiting') OR EXISTS(SELECT 1 FROM adoption_follows)))))
+                AND NOT EXISTS(SELECT 1 FROM identity_retirements r WHERE r.event=signed_standing.event
+                    AND EXISTS(SELECT 1 FROM group_admissions g WHERE g.lifetime=r.lifetime))
                 AND NOT EXISTS(SELECT 1 FROM account_lifetimes a WHERE a.incarnation=signed_standing.lifetime AND a.standing_sequence=signed_standing.sequence)")
                 .bind(crate::history::now()-30*86400).execute(&self.pool).await?;
-            sqlx::query("DELETE FROM adoption_lifetimes WHERE NOT EXISTS(SELECT 1 FROM room_generations WHERE phase='awaiting') AND NOT EXISTS(SELECT 1 FROM adoption_follows)")
-                .execute(&self.pool).await?;
-            // A verified open can hold an old group beyond the ordinary
-            // replay window. Keep only the evidence it may still need.
             sqlx::query("DELETE FROM closed_lifetimes WHERE issued<? AND
-                NOT EXISTS(SELECT 1 FROM group_admissions g WHERE g.lifetime=closed_lifetimes.lifetime)
-                AND (NOT historical OR (NOT EXISTS(SELECT 1 FROM room_generations WHERE phase='awaiting') AND NOT EXISTS(SELECT 1 FROM adoption_follows)))")
+                NOT EXISTS(SELECT 1 FROM group_admissions g WHERE g.lifetime=closed_lifetimes.lifetime)")
                 .bind(crate::history::now()-30*86400).execute(&self.pool).await?;
             sqlx::query("DELETE FROM account_places WHERE guest_until<=?")
                 .bind(crate::history::now())
@@ -3504,12 +3498,32 @@ mod tests {
         (later, next)
     }
 
+    #[tokio::test]
+    async fn fresh_groups_have_no_cutover_tables_or_phase() -> anyhow::Result<()> {
+        let db = Db::open_in_memory().await?;
+        let legacy: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name LIKE 'adoption_%'
+            OR name IN ('pending_old_deletions','pending_room_kinds','old_public_names','awaiting_deadline','finish_adoption')")
+            .fetch_one(&db.pool).await?;
+        assert_eq!(legacy, 0);
+        assert!(sqlx::query("INSERT INTO room_generations(room,generation,revision,phase,epoch) VALUES('r',1,1,'awaiting',0)")
+            .execute(&db.pool).await.is_err());
+        for phase in ["active", "retired", "ended", "moved"] {
+            sqlx::query("INSERT INTO room_generations(room,generation,revision,phase,epoch) VALUES(?,1,1,?,0)")
+                .bind(phase).bind(phase).execute(&db.pool).await?;
+        }
+        Ok(())
+    }
+
     /// A migration that has shipped is never edited: a server that ran it
     /// keeps its checksum and refuses to start on a changed one. A change
     /// to the schema goes in a new migration, added here.
     #[test]
     fn shipped_migrations_are_never_edited() {
-        const SHIPPED: &[(i64, &str)] = &[(1, "49dbec163fd915e3"), (2, "889afd57f11c2baa")];
+        const SHIPPED: &[(i64, &str)] = &[
+            (1, "49dbec163fd915e3"),
+            (2, "889afd57f11c2baa"),
+            (3, "eefb3ef301ae3723"),
+        ];
         let found = MIGRATOR
             .iter()
             .map(|m| {

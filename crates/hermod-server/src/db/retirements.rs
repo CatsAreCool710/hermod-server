@@ -248,7 +248,7 @@ mod tests {
             control_revision: 1,
         };
         let enrollment = device.enroll(&actor, &at.group)?;
-        let occupied = [enrollment.admission(0, Some(0))?];
+        let occupied = [enrollment.admission(0, 0)?];
         let key = Proposer {
             domain: host.into(),
             generation: 1,

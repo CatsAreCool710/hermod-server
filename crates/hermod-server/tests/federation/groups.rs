@@ -173,7 +173,7 @@ impl Person {
         // A new login proves the existing MLS leaf. Enrolling again would
         // generate a new membership key for a different admission.
         let slot = if let Some((prior, _)) = phone.slots.remove(room) {
-            assert_eq!(prior.admission(0, Some(0)).unwrap().group, *scope);
+            assert_eq!(prior.admission(0, 0).unwrap().group, *scope);
             prior
         } else {
             phone.device.enroll(&challenge.account, scope).unwrap()
@@ -198,7 +198,7 @@ impl Person {
 
     pub(super) async fn rebind(&mut self, key: &RoomKey) {
         let (slot, proof) = &self.phone().slots[&key.id()];
-        let scope = slot.admission(0, Some(0)).unwrap().group;
+        let scope = slot.admission(0, 0).unwrap().group;
         let host = proof.binding.challenge.hub.clone();
         self.bind(&host, &scope).await;
     }
@@ -280,7 +280,6 @@ impl Person {
             revision,
             control_revision,
             channel,
-            frozen: None,
             ..
         } = self
             .exchange(&host, &room, Request::State { room: room.clone() })
@@ -301,7 +300,7 @@ impl Person {
             revision,
             control_revision,
         };
-        let places = vec![slot.admission(0, Some(0)).unwrap()];
+        let places = vec![slot.admission(0, 0).unwrap()];
         let base = Base {
             at: &initial,
             installed: verified.active(),
@@ -939,7 +938,7 @@ impl Active {
         let removal = device
             .carry_batch(key, &base, &self.places[0], true, |place, e| {
                 place.account.address == address
-                    && e.source.covers_kick(place, &state.position, None)
+                    && e.source.covers_kick(place, &state.position)
                     && e.source.authority().is_some_and(|a| {
                         a.channel == self.channel
                             && a.revision == state.position.control_revision

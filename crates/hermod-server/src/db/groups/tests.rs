@@ -133,7 +133,7 @@ async fn public_start_requires_all_parts_and_rolls_back_with_its_receipt() -> an
         revision: 1,
         control_revision: 0,
     };
-    let occupied = [slot.admission(0, Some(0))?];
+    let occupied = [slot.admission(0, 0)?];
     let channel = Channel {
         host: HOST.into(),
         creation: Id::fresh(),
@@ -168,7 +168,7 @@ async fn public_start_requires_all_parts_and_rolls_back_with_its_receipt() -> an
                 group: other,
                 ..at.clone()
             },
-            occupied: &[second.admission(0, Some(0))?],
+            occupied: &[second.admission(0, 0)?],
             ..base
         },
         &second,

@@ -117,7 +117,6 @@ pub(super) async fn prepare(
     ch: &hermod_proto::binding::Challenge,
 ) -> anyhow::Result<Option<Event>> {
     let room = &ch.room;
-    let frozen = super::super::generations::awaiting(conn, room).await?;
     let (generation, revision) = if let Some(row) =
         sqlx::query("SELECT generation,revision,phase FROM room_generations WHERE room=?")
             .bind(room)
@@ -126,7 +125,6 @@ pub(super) async fn prepare(
     {
         let current = u64::try_from(row.try_get::<i64, _>("generation")?)?;
         let generation = match row.try_get::<&str, _>("phase")? {
-            "awaiting" => current,
             "retired" | "ended" => current.checked_add(1).context("Generation exhausted")?,
             _ => return Ok(None),
         };
@@ -156,7 +154,6 @@ pub(super) async fn prepare(
         generation,
         revision,
         control_revision,
-        frozen,
     }))
 }
 

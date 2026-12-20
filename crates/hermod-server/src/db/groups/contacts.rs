@@ -55,8 +55,7 @@ pub(super) async fn start(
     {
         return Ok(false);
     }
-    // Even after an adoption, nobody can send until the other lifetime
-    // independently consents. Check *all* adopted leaves on confirmation.
+    // Both account lifetimes must independently consent before sending.
     sqlx::query("INSERT INTO contact_rooms(room,inviter,creator) VALUES(?,?,?)")
         .bind(room)
         .bind(creator.incarnation.0.as_slice())
@@ -126,7 +125,7 @@ pub(super) async fn access(
     channel: &Channel,
     a: &Attempt,
 ) -> anyhow::Result<bool> {
-    if matches!(a.operation, Operation::Create | Operation::Adopt) {
+    if matches!(a.operation, Operation::Create) {
         return Ok(actor.at_home(&channel.host));
     }
     let Some(room) = Contact::read(conn, &a.group.room).await? else {

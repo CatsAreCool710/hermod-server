@@ -81,7 +81,7 @@ async fn prepare(
         revision: 1,
         control_revision: 0,
     };
-    let first = [kim.slot.admission(0, Some(0))?];
+    let first = [kim.slot.admission(0, 0)?];
     let base = Base {
         channel: &channel,
         at: &at,

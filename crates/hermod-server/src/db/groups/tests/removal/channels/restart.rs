@@ -1394,7 +1394,7 @@ async fn deliver_restart(later: bool) -> anyhow::Result<()> {
         .bind(time - i64::try_from(hermod_proto::objects::REPLAY_DAYS)? * 86400)
         .execute(&db.pool)
         .await?;
-    db.retire_unopened(time).await?;
+    db.sweep_group_evidence(time).await?;
     if let Some(query) = read_page {
         assert!(
             server
@@ -1441,7 +1441,7 @@ async fn deliver_restart(later: bool) -> anyhow::Result<()> {
             .await?
             .is_none()
     );
-    db.retire_unopened(time + hermod_proto::restart::GRANT_SECONDS)
+    db.sweep_group_evidence(time + hermod_proto::restart::GRANT_SECONDS)
         .await?;
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM restart_requests")

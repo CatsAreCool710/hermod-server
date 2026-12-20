@@ -31,7 +31,7 @@ fn permitted(m: &Manifest) -> bool {
             Object::SealedInfo => m.scope.operation != Control,
             Object::Commit => !matches!(m.scope.operation, Control | Repair),
             Object::PublicTree | Object::InitialInfo => {
-                matches!(m.scope.operation, Create | Adopt | StartOver)
+                matches!(m.scope.operation, Create | StartOver)
             }
             Object::SealedJoin => m.scope.operation == Join,
             Object::RestartEvidence => m.scope.operation == StartOver,

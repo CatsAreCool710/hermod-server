@@ -521,7 +521,6 @@ pub(super) async fn signed_contact(server: &Server) -> anyhow::Result<JoinedPair
         generation: 1,
         revision,
         control_revision,
-        frozen: None,
         ..
     } = kim.ask(Request::State { room: key.id() }).await
     else {
@@ -538,7 +537,7 @@ pub(super) async fn signed_contact(server: &Server) -> anyhow::Result<JoinedPair
         revision,
         control_revision,
     };
-    let occupied = [kim.slot.admission(0, Some(0))?];
+    let occupied = [kim.slot.admission(0, 0)?];
     let initial = Base {
         channel: &channel,
         at: &position,
@@ -884,7 +883,7 @@ impl Peer {
     }
 
     pub(super) async fn activated(self, key: &RoomKey) -> Self {
-        let scope = self.slot.admission(0, Some(0)).unwrap().group;
+        let scope = self.slot.admission(0, 0).unwrap().group;
         let FirstChange { mut kim, first, .. } =
             draft_start(self, key.clone(), scope).await.unwrap();
         let saved = kim.commit(&first).await.unwrap();
@@ -924,7 +923,7 @@ impl Peer {
         };
         let signed = state.open(&self.origin.key).unwrap();
         assert_eq!(signed.position.epoch, 1);
-        let actor = self.slot.admission(0, Some(0)).unwrap();
+        let actor = self.slot.admission(0, 0).unwrap();
         assert_eq!(signed.position.group, actor.group);
         assert!(signed.matches_roster(&[actor]));
     }
@@ -980,7 +979,7 @@ async fn channels_cannot_be_started_as_contacts() -> anyhow::Result<()> {
             kim.open(&key).await;
         }
         let verified = kim.discover().await;
-        let occupied = [kim.slot.admission(0, Some(0))?];
+        let occupied = [kim.slot.admission(0, 0)?];
         let base = Base {
             channel: &Channel {
                 host: HOST.into(),
@@ -1036,7 +1035,7 @@ async fn an_admin_without_an_admission_cannot_start_a_private_group() -> anyhow:
     peer.open(&key).await;
     let id = server.db.find_user("Ana").await?.unwrap().id;
     assert!(server.db.is_member(&room, id).await?);
-    let scope = peer.slot.admission(0, Some(0))?.group;
+    let scope = peer.slot.admission(0, 0)?.group;
     let FirstChange {
         kim: mut ana,
         first,
@@ -1062,7 +1061,6 @@ async fn draft_start(mut kim: Peer, key: RoomKey, scope: Group) -> anyhow::Resul
         generation: 1,
         revision,
         control_revision,
-        frozen: None,
         ..
     } = kim.ask(Request::State { room: key.id() }).await
     else {
@@ -1074,7 +1072,7 @@ async fn draft_start(mut kim: Peer, key: RoomKey, scope: Group) -> anyhow::Resul
         revision,
         control_revision,
     };
-    let occupied = [kim.slot.admission(0, Some(0))?];
+    let occupied = [kim.slot.admission(0, 0)?];
     let base = Base {
         channel: &channel,
         at: &at,
@@ -1270,7 +1268,7 @@ impl Active {
     }
 
     pub(super) async fn begin(peer: Peer, key: &RoomKey) -> anyhow::Result<(Self, Person)> {
-        let scope = peer.slot.admission(0, Some(0))?.group;
+        let scope = peer.slot.admission(0, 0)?.group;
         let start = draft_start(peer, key.clone(), scope).await?;
         let (group, peer) = Self::create(start).await?;
         Ok((group, peer.person))
@@ -1450,7 +1448,7 @@ async fn prepare(server: &Server) -> anyhow::Result<Prepared> {
         occupied: std::slice::from_ref(first.actor()),
         previous: None,
     };
-    let other = [ana.slot.admission(0, Some(0))?];
+    let other = [ana.slot.admission(0, 0)?];
     let competing = ana.device.start_group(
         &key,
         &Base {

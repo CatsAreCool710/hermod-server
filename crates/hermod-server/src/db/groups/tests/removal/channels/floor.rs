@@ -72,7 +72,7 @@ async fn the_floor_and_recording_share_the_checked_epoch_and_admission() -> anyh
     // recording, even if neither the group nor the epoch changed.
     let mut tx = server.db.begin_write().await?;
     let mut replaced = permit.admission().clone();
-    replaced.admitted = Some(at.epoch);
+    replaced.admitted = at.epoch;
     assert_ne!(&replaced, permit.admission());
     sqlx::query("UPDATE group_admissions SET admission=? WHERE room=? AND leaf=?")
         .bind(serde_json::to_vec(&replaced)?)

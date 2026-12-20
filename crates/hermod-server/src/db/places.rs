@@ -286,7 +286,7 @@ impl PublicProof {
             && head.previous.is_some()
             && head.attempt.operation == Operation::Join
             && head.attempt.base.checked_add(1) == Some(head.epoch)
-            && leaf.admitted == Some(head.epoch)
+            && leaf.admitted == head.epoch
             && head.attempt.group == leaf.group
             && leaf.group.valid()
             && leaf.account == *who

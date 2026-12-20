@@ -49,7 +49,7 @@ pub(super) async fn read(
             let Some(epoch) = m.scope.base.checked_add(1) else {
                 return Ok(None);
             };
-            live.places.iter().find(|p| p.admitted == Some(epoch))
+            live.places.iter().find(|p| p.admitted == epoch)
         }
         _ => None,
     };

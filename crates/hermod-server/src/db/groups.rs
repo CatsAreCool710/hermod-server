@@ -4,7 +4,7 @@
 use super::{Db, authority, ownership::directory, places, uploads};
 use anyhow::{Context, ensure};
 use hermod_mls::{
-    observer::{Current, Observer, Predecessor, Submission},
+    observer::{Current, Observer, Submission},
     storage::{Provider, Storage},
 };
 use hermod_proto::{
@@ -24,7 +24,6 @@ mod announcement;
 pub(super) mod cases;
 pub(super) mod channels;
 pub(super) mod contacts;
-mod cutover;
 pub(super) mod expiry;
 mod idle;
 pub(super) mod leaving;
@@ -267,7 +266,7 @@ async fn access(
     }
     let admission = matches!(
         a.operation,
-        Operation::Join | Operation::Create | Operation::Adopt | Operation::StartOver
+        Operation::Join | Operation::Create | Operation::StartOver
     );
     // Permission to self-join a public group does not authorize a
     // visitor to create its first leaf. Creation requires an Owner
@@ -280,61 +279,6 @@ async fn access(
         return places::admitted(conn, row.try_get("id")?, &ch.account, true).await;
     }
     Ok(true)
-}
-
-/// The proof names the earlier signer. Repeat all independent checks
-/// available before the observer has imported the first public tree.
-pub(super) async fn existing_open(
-    conn: &mut SqliteConnection,
-    session: &Session,
-    frozen: &hermod_proto::wire::Adoption,
-) -> anyhow::Result<bool> {
-    let b = session.binding();
-    let ch = &b.challenge;
-    let Some(open) = b.opening.as_ref().filter(|o| o.matches(frozen)) else {
-        return Ok(false);
-    };
-    if cutover::resolve(
-        conn,
-        &ch.room,
-        &ch.account.address,
-        ch.account.identity,
-        &ch.hub,
-    )
-    .await?
-    .as_ref()
-        != Some(&ch.account)
-    {
-        return Ok(false);
-    }
-    let Some(Event::Preparation {
-        channel,
-        revision,
-        control_revision,
-        ..
-    }) = live::prepare(conn, ch).await?
-    else {
-        return Ok(false);
-    };
-    let Some(channel) = channel else {
-        // An old contact lacks an independent roster. Never treat
-        // a missing channel authority as a contact.
-        return Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM rooms r JOIN account_lifetimes a ON a.incarnation=?2
-             JOIN users u ON u.id=a.account WHERE r.id=?1 AND r.closable AND u.suspended_until<=unixepoch()
-             AND NOT EXISTS(SELECT 1 FROM channels WHERE room_id=?1)
-             AND NOT EXISTS(SELECT 1 FROM moved_rooms WHERE room=?1))"
-        ).bind(&ch.room).bind(ch.account.incarnation.0.as_slice()).fetch_one(conn).await?);
-    };
-    let check = Attempt {
-        group: open.group.clone(),
-        base: open.epoch,
-        revision,
-        control_revision,
-        operation: Operation::Adopt,
-        attempt: ch.session,
-    };
-    access(conn, session, &channel, &check).await
 }
 
 struct Accepted<'a> {
@@ -368,7 +312,7 @@ impl Accepted<'_> {
         Observer::load(&Storage::new(conn), &current)?;
         sqlx::query("INSERT INTO room_generations(room,generation,revision,phase,epoch) VALUES(?,?,?,'active',?)
             ON CONFLICT(room) DO UPDATE SET generation=excluded.generation,revision=excluded.revision,
-            phase='active',epoch=excluded.epoch,cutover=NULL,opened=NULL")
+            phase='active',epoch=excluded.epoch")
             .bind(room).bind(generation).bind(revision).bind(epoch).execute(&mut *conn).await?;
         let signed = serde_json::to_vec(&(self.head, &self.signer.device_key))?;
         let key = serde_json::to_vec(self.key)?;
@@ -526,8 +470,13 @@ impl Db {
         {
             return Ok(None);
         }
-        let frozen=sqlx::query("SELECT g.generation,g.revision,g.epoch,g.phase,g.opened,r.auth_key FROM room_generations g
-            LEFT JOIN rooms r ON g.room=r.id WHERE g.room=?").bind(room).fetch_optional(&mut *tx).await?;
+        let frozen = sqlx::query(
+            "SELECT g.generation,g.revision,g.epoch,g.phase,r.auth_key FROM room_generations g
+            LEFT JOIN rooms r ON g.room=r.id WHERE g.room=?",
+        )
+        .bind(room)
+        .fetch_optional(&mut *tx)
+        .await?;
         let generation = i64::try_from(a.group.generation)?;
         let revision = i64::try_from(a.revision)?;
         let base = i64::try_from(a.base)?;
@@ -538,24 +487,6 @@ impl Db {
                     && r.try_get::<i64, _>("generation")?.checked_add(1) == Some(generation)
                     && r.try_get::<i64, _>("revision")? == revision
                     && base == 0
-            }
-            (Operation::Adopt, Some(r)) if r.try_get::<&str, _>("phase")? == "awaiting" => {
-                let Some(start) = super::generations::awaiting(&mut tx, room).await? else {
-                    return Ok(Some(Event::Refused {
-                        request: digest,
-                        reason: Reason::Stale,
-                    }));
-                };
-                session.binding().opening.as_ref().is_some_and(|open| {
-                    open.matches(&start)
-                        && open.epoch == a.base
-                        && open.group == a.group
-                        && open.leaf == signed.actor.leaf
-                }) && r.try_get::<Option<i64>, _>("opened")?.is_some()
-                    && r.try_get::<i64, _>("generation")? == generation
-                    && r.try_get::<i64, _>("revision")? == revision
-                    && r.try_get::<i64, _>("epoch")? == base
-                    && r.try_get::<Option<&[u8]>, _>("auth_key")? == Some(auth)
             }
             (
                 Operation::Join | Operation::Rotate | Operation::Renew | Operation::Remove,
@@ -576,7 +507,7 @@ impl Db {
             // A concurrent start already won. A bare refusal cannot
             // settle the other device's durable draft. Keep its exact
             // result for authenticated retries, including after restart.
-            if matches!(a.operation, Operation::Create | Operation::Adopt)
+            if matches!(a.operation, Operation::Create)
                 && let Some(active) = frozen.as_ref()
                 && active.try_get::<&str, _>("phase")? == "active"
                 && active.try_get::<i64, _>("generation")? == generation
@@ -613,9 +544,8 @@ impl Db {
             control_revision: a.control_revision,
         };
         let wire = &bytes[&Object::Commit];
-        let adopting = a.operation == Operation::Adopt;
-        let starting = adopting || a.operation == Operation::Create;
-        let mut installed = (!adopting).then(|| key.clone());
+        let starting = a.operation == Operation::Create;
+        let mut installed = Some(key.clone());
         let mut resulting = key.clone();
         let mut proposals = Vec::new();
         let mut rosters = Vec::new();
@@ -721,37 +651,11 @@ impl Db {
         } else {
             let info = &bytes[&Object::InitialInfo];
             let tree = &bytes[&Object::PublicTree];
-            let initial = if adopting {
-                let Ok(old) = Predecessor::verify(&at, info, tree) else {
-                    return Ok(refuse(Reason::Invalid));
-                };
-                // The resolver runs synchronously over authenticated members,
-                // using this transaction's view of the home bindings.
-                let places = tokio::task::block_in_place(|| {
-                    old.admissions(|address, identity| {
-                        tokio::runtime::Handle::current()
-                            .block_on(cutover::resolve(
-                                &mut tx,
-                                room,
-                                address,
-                                identity.try_into().ok()?,
-                                &key.domain,
-                            ))
-                            .ok()
-                            .flatten()
-                    })
-                });
-                let Ok(places) = places else {
-                    return Ok(refuse(Reason::MissingProof));
-                };
-                places
-            } else {
-                vec![signed.actor.clone()]
-            };
+            let initial = vec![signed.actor.clone()];
             let current = Current {
                 at: &at,
                 occupied: &initial,
-                installed: (!adopting).then_some(key),
+                installed: Some(key),
             };
             let change = Submission {
                 channel: &signed.channel,
@@ -759,7 +663,7 @@ impl Db {
                 actor: &signed.actor,
                 head: &head,
                 prior: None,
-                next_key: adopting.then_some(key),
+                next_key: None,
                 batch: None,
                 wire,
             };
@@ -821,8 +725,7 @@ impl Db {
             evidence: hermod_proto::proposed::ReplayEvidence {
                 actor: signed.actor.clone(),
                 installed,
-                successor: matches!(a.operation, Operation::Adopt | Operation::Rotate)
-                    .then(|| key.clone()),
+                successor: matches!(a.operation, Operation::Rotate).then(|| key.clone()),
                 proposals,
                 rosters,
             },
@@ -864,18 +767,6 @@ impl Db {
                 .bind(room).bind(signed.actor.leaf).bind(serde_json::to_vec(&signed.actor)?)
                 .execute(&mut *tx).await?;
             ensure!(done.rows_affected() == 1, "Missing joining admission");
-        }
-        if adopting {
-            channels::adopted(&mut tx, room, &signed.channel, &occupied, base).await?;
-            for place in &occupied {
-                if terminal::apply(&mut tx, place, &key.domain).await? {
-                    continue;
-                }
-                let Some(list) = lists::current(&mut tx, place).await? else {
-                    return Ok(refuse(Reason::MissingProof));
-                };
-                lists::apply(&mut tx, place, &list).await?;
-            }
         }
         self.permits.pause(room);
         finish(tx, session, m, next, Outcome::Accepted, Some(a.attempt)).await

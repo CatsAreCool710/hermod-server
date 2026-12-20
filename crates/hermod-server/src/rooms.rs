@@ -3857,7 +3857,7 @@ async fn handle_inner(
             // Check only after the final access decision and before
             // answering. Never count a new ticket or an ordinary bind.
             let exists = if let Some(s) = session(&room) {
-                match db.record_member_open(user_id, &s).await {
+                match db.check_member_open(user_id, &s).await {
                     Ok(exists) => exists,
                     Err(error) => {
                         state.rooms.lock().leave(conn, &room);

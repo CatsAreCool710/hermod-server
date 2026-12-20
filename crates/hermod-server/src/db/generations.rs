@@ -1,42 +1,9 @@
-//! Cutover is a database decision. Read the fixed deadline and the
-//! first verified open under the same write lock as retirement.
+//! Current public group storage and expiry of replay evidence.
 use super::Db;
 use anyhow::{Context, ensure};
 use hermod_mls::storage::Storage;
-use hermod_proto::{binding::Session, wire::Adoption};
+use hermod_proto::binding::Session;
 use sqlx::{Row, SqliteConnection};
-
-#[cfg(test)]
-mod opening;
-
-pub(super) async fn awaiting(
-    conn: &mut SqliteConnection,
-    room: &str,
-) -> anyhow::Result<Option<Adoption>> {
-    let Some(row)=sqlx::query("SELECT generation,epoch,cutover,opened FROM room_generations WHERE room=? AND phase='awaiting'")
-        .bind(room).fetch_optional(conn).await? else {return Ok(None)};
-    Ok(Some(Adoption {
-        room: room.into(),
-        generation: row.try_get::<i64, _>("generation")?.try_into()?,
-        epoch: row.try_get::<i64, _>("epoch")?.try_into()?,
-        cutover: row.try_get("cutover")?,
-        opened: row.try_get("opened")?,
-    }))
-}
-
-async fn retire(conn: &mut SqliteConnection, start: &Adoption, now: i64) -> anyhow::Result<()> {
-    ensure!(start.retire(now), "Room is still eligible for adoption.");
-    super::retirements::remember(conn, &start.room, false).await?;
-    let done=sqlx::query("UPDATE room_generations SET phase='retired',revision=revision+1,cutover=NULL,epoch=0
-        WHERE room=? AND generation=? AND phase='awaiting' AND opened IS NULL AND epoch=? AND cutover=?")
-        .bind(&start.room).bind(i64::try_from(start.generation)?).bind(i64::try_from(start.epoch)?).bind(start.cutover)
-        .execute(&mut *conn).await?;
-    ensure!(done.rows_affected() == 1, "Room changed while retiring.");
-    // The channel, authorities, active access restrictions, source
-    // facts and monotonic counters survive. Nothing sealed for that
-    // audience can be delivered to a fresh group.
-    remove_sealed(conn, &start.room).await
-}
 
 /// Retire through the library so queued external proposals go before
 /// their group. Never delete the adapter's rows by a guessed SQL layout.
@@ -68,7 +35,7 @@ pub(super) async fn end(conn: &mut SqliteConnection, room: &str) -> anyhow::Resu
         "DELETE FROM removal_causes WHERE room=?",
         "DELETE FROM room_dues WHERE room=?",
         "DELETE FROM room_retention WHERE room=?",
-        "UPDATE room_generations SET phase='ended',epoch=0,revision=revision+1,opened=NULL,cutover=NULL WHERE room=? AND phase!='ended'",
+        "UPDATE room_generations SET phase='ended',epoch=0,revision=revision+1 WHERE room=? AND phase!='ended'",
     ] {
         sqlx::query(sql).bind(room).execute(&mut *conn).await?;
     }
@@ -107,11 +74,8 @@ impl Db {
         Ok(())
     }
 
-    /// Called only for an authenticated member after room access, the
-    /// signed list and the membership signer have been checked. An open
-    /// from a known but stale epoch still qualifies. A poll never does.
-    /// Return whether the room still exists after applying its deadline.
-    pub(crate) async fn record_member_open(
+    /// Recheck the session and account after the room access decision.
+    pub(crate) async fn check_member_open(
         &self,
         user: i64,
         session: &Session,
@@ -125,18 +89,8 @@ impl Db {
             "Room identity changed."
         );
         let room = &auth.challenge.room;
-        let existing = if auth.opening.is_some()
-            && let Some(frozen) = awaiting(&mut tx, room).await?
-            && !frozen.retire(crate::history::now())
-            && frozen.opened.is_none()
-        {
-            super::groups::existing_open(&mut tx, session, &frozen).await?
-        } else {
-            false
-        };
         let now = crate::history::now();
         ensure!(auth.challenge.expires > now, "Room session expired.");
-        decide(&mut tx, room, now, existing).await?;
         let exists = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rooms WHERE id=?)")
             .bind(room)
             .fetch_one(&mut *tx)
@@ -145,18 +99,8 @@ impl Db {
         Ok(exists)
     }
 
-    pub(super) async fn retire_unopened(&self, now: i64) -> anyhow::Result<()> {
+    pub(super) async fn sweep_group_evidence(&self, now: i64) -> anyhow::Result<()> {
         let mut tx = self.begin_write().await?;
-        let rooms: Vec<String> = sqlx::query_scalar(
-            "SELECT room FROM room_generations WHERE phase='awaiting'
-            AND opened IS NULL AND cutover<=? ORDER BY cutover LIMIT 128",
-        )
-        .bind(now.saturating_sub(hermod_proto::wire::ADOPTION_SECONDS))
-        .fetch_all(&mut *tx)
-        .await?;
-        for room in rooms {
-            decide(&mut tx, &room, now, false).await?;
-        }
         sqlx::query("DELETE FROM group_uploads WHERE expires<=?")
             .bind(now)
             .execute(&mut *tx)
@@ -188,27 +132,6 @@ impl Db {
         tx.commit().await?;
         Ok(())
     }
-}
-
-async fn decide(
-    conn: &mut SqliteConnection,
-    room: &str,
-    now: i64,
-    member: bool,
-) -> anyhow::Result<Option<Adoption>> {
-    let Some(mut start) = awaiting(conn, room).await? else {
-        return Ok(None);
-    };
-    if start.retire(now) {
-        retire(conn, &start, now).await?;
-        return Ok(None);
-    }
-    if member && start.opened.is_none() {
-        ensure!(start.admit_open(now), "Cannot verify the adoption time.");
-        sqlx::query("UPDATE room_generations SET opened=? WHERE room=? AND phase='awaiting' AND opened IS NULL")
-            .bind(now).bind(room).execute(conn).await?;
-    }
-    Ok(Some(start))
 }
 
 #[cfg(test)]
@@ -247,7 +170,7 @@ mod tests {
             .await?,
             0
         );
-        db.retire_unopened(100 + 30 * 86400).await?;
+        db.sweep_group_evidence(100 + 30 * 86400).await?;
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT at FROM group_attempts")
                 .fetch_all(&db.pool)

@@ -114,7 +114,7 @@ pub(crate) async fn sweeper(state: AppState) {
 }
 
 /// Ask for fresh keys in active rooms. Only the host observing an
-/// adopted group can identify idle devices and propose their removal.
+/// active group can identify idle devices and propose their removal.
 pub(crate) async fn ask_refreshes(state: &AppState, now: i64) -> anyhow::Result<()> {
     let settings = state.settings();
     let every = i64::from(settings.refresh_hours) * 3600;

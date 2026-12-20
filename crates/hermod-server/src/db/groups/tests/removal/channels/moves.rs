@@ -30,7 +30,7 @@ async fn bytes(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_signed_move_cannot_skip_adoption() -> anyhow::Result<()> {
+async fn a_signed_move_requires_a_verified_group() -> anyhow::Result<()> {
     let db = Db::open_in_memory().await?;
     let room = RoomKey::for_channel("den", HOST, Reach::Local);
     let name = room.id();
@@ -352,7 +352,7 @@ async fn a_move_retires_the_tree_but_a_final_member_can_replay_to_the_note() -> 
             .await?
             .is_none()
     );
-    db.retire_unopened(now() + i64::try_from(REPLAY_DAYS)? * 86400)
+    db.sweep_group_evidence(now() + i64::try_from(REPLAY_DAYS)? * 86400)
         .await?;
     for table in [
         "move_readers",

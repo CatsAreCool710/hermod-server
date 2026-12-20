@@ -2989,7 +2989,7 @@ pub(super) mod tests {
         };
         let base = hermod_e2ee::round::Base {
             at: &initial,
-            occupied: &[slot.admission(0, Some(0))?],
+            occupied: &[slot.admission(0, 0)?],
             channel: &live.head.channel,
             installed: Some(&proposer),
             previous: None,

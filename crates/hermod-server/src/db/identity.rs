@@ -218,14 +218,8 @@ impl Db {
             .bind(current.operation.0.as_slice())
             .execute(&mut *tx)
             .await?;
-        let historical = sqlx::query("DELETE FROM adoption_lifetimes WHERE lifetime=?")
-            .bind(lifetime)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-            != 0;
-        sqlx::query("INSERT INTO identity_retirements(lifetime,address,identity,historical,consent,event) VALUES(?,?,?,?,?,?)")
-            .bind(lifetime).bind(&old.address).bind(old.identity.as_slice()).bind(historical)
+        sqlx::query("INSERT INTO identity_retirements(lifetime,address,identity,consent,event) VALUES(?,?,?,?,?)")
+            .bind(lifetime).bind(&old.address).bind(old.identity.as_slice())
             .bind(change.proof.consent.digest().0.as_slice()).bind(current.operation.0.as_slice()).execute(&mut *tx).await?;
         let contacts =
             groups::terminal::end_identity(&mut tx, old, &event, &issuer, &self.permits).await?;

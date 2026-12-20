@@ -112,46 +112,6 @@ pub(super) async fn apply(
     Ok(true)
 }
 
-/// Resolve only the incarnation present at upgrade. Re-registering even
-/// the same name and public key does not revive an old credential.
-pub(in crate::db) async fn at_cutover(
-    conn: &mut SqliteConnection,
-    address: &str,
-    identity: [u8; 32],
-    domain: &str,
-) -> anyhow::Result<Option<Account>> {
-    let Some(address) = hermod_proto::account_of_server(address, domain) else {
-        return Ok(None);
-    };
-    if let Some(id) = sqlx::query_scalar::<_, Vec<u8>>(
-        "SELECT lifetime FROM closed_lifetimes
-            WHERE address=?1 AND identity=?2 AND historical
-            UNION ALL SELECT lifetime FROM identity_retirements
-            WHERE address=?1 AND identity=?2 AND historical",
-    )
-    .bind(&address)
-    .bind(identity.as_slice())
-    .fetch_optional(&mut *conn)
-    .await?
-    {
-        let who = Account {
-            address,
-            identity,
-            incarnation: Id(id.as_slice().try_into()?),
-        };
-        return Ok(recorded(conn, &who, Some(domain)).await?.map(|_| who));
-    }
-    let Some(principal) = authority::principal(conn, &address, domain)
-        .await?
-        .filter(|a| a.identity == identity)
-    else {
-        return Ok(None);
-    };
-    let historical=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM account_lifetimes a JOIN adoption_lifetimes d ON d.lifetime=a.incarnation WHERE a.incarnation=? AND NOT a.fenced)")
-        .bind(principal.incarnation.0.as_slice()).fetch_one(conn).await?;
-    Ok(historical.then_some(principal))
-}
-
 pub(in crate::db) async fn close(
     conn: &mut SqliteConnection,
     id: i64,
@@ -160,8 +120,7 @@ pub(in crate::db) async fn close(
     signer: &ed25519_dalek::SigningKey,
     permits: &permits::Permits,
 ) -> anyhow::Result<Vec<String>> {
-    let row=sqlx::query("SELECT u.name_key,u.identity,u.local_only AS local,u.device_list,a.incarnation,
-        EXISTS(SELECT 1 FROM adoption_lifetimes d WHERE d.lifetime=a.incarnation) AS historical
+    let row=sqlx::query("SELECT u.name_key,u.identity,u.local_only AS local,u.device_list,a.incarnation
         FROM users u JOIN account_lifetimes a ON a.account=u.id WHERE u.id=? AND a.fenced AND NOT u.pending")
         .bind(id).fetch_one(&mut *conn).await?;
     let lifetime: &[u8] = row.try_get("incarnation")?;
@@ -202,9 +161,9 @@ pub(in crate::db) async fn close(
                 .0
                 .to_vec()
         });
-    sqlx::query("INSERT INTO closed_lifetimes(lifetime,address,identity,historical,local,final_list,signed,signer,issued)
-        VALUES(?,?,?,?,?,?,?,?,?)").bind(lifetime).bind(address).bind(who.identity.as_slice())
-        .bind(row.try_get::<bool,_>("historical")?).bind(row.try_get::<bool,_>("local")?)
+    sqlx::query("INSERT INTO closed_lifetimes(lifetime,address,identity,local,final_list,signed,signer,issued)
+        VALUES(?,?,?,?,?,?,?,?)").bind(lifetime).bind(address).bind(who.identity.as_slice())
+        .bind(row.try_get::<bool,_>("local")?)
         .bind(final_list)
         .bind(serde_json::to_vec(&event)?).bind(key_id).bind(now).execute(&mut *conn).await?;
     end_identity(conn, &who, &event, &issuer, permits).await

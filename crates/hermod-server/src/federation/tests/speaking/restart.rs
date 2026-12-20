@@ -191,7 +191,7 @@ async fn create(
             control_revision,
         },
         channel: &channel,
-        occupied: &[ana.slot.admission(0, Some(0))?],
+        occupied: &[ana.slot.admission(0, 0)?],
         installed: Some(&key),
         previous: None,
     };

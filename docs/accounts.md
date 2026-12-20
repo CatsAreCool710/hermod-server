@@ -15,22 +15,6 @@ again at login. A former candidate cannot use an old offer after their
 last admitted device leaves. The Owner receives the lapse in the same
 ordered notice queue used for other channel changes.
 
-For an old group awaiting adoption, an existing device signs a
-separate opening claim using its saved membership key. The server
-checks the frozen position, account lifetime and current permission
-to open the room. An older confirmed epoch counts toward keeping
-the room, but only the current epoch can be adopted. A normal
-login, a new enrollment and an unused invitation leave the
-30-day retirement deadline in place.
-
-An existing member at the frozen epoch can resolve the credentials
-from its saved group. The host asks each remote member's home for
-the account that existed at upgrade. The home checks the original
-room credential and the prior follow. The host checks the current
-signed device list and key log or the signed account ending. If a
-home is offline or the evidence conflicts, adoption waits. Opening
-a new account with the same name and key cannot claim an old place.
-
 The device keeps the original host beside a pending signed departure
 in its encrypted store. Reconnecting can finish delivery even if the
 channel is already gone from the account's list. Only a receipt for
@@ -797,10 +781,8 @@ For groups hosted here the server checks every occupied device,
 including devices in contact conversations. It records the signed
 closure and the pending removals in the same transaction that erases
 the login. Sending waits until a member commits the removals.
-An older group still awaiting adoption can use an authenticated
-closure from after the upgrade. A name alone never authorizes removal.
-The server retains the proof for 30 days and longer while an affected
-device remains or a frozen group might need it for adoption.
+A name alone never authorizes removal. The server retains the proof for
+30 days and longer while an affected device remains.
 
 Disabling an account is reversible. It cannot supply a final closure
 for the public group.
@@ -1197,7 +1179,7 @@ answer for the unchanged group and retires all pages of the old
 snapshot. A repair never discloses a new joining key to the host.
 If no device can verify the accepted group, sending stays paused.
 
-On creation and adoption the host verifies the initial public tree
+On creation the host verifies the initial public tree
 with OpenMLS. The initial joining key is visible to the host during
 this operation. There is no conversation in that starting epoch.
 The device advances the group immediately and seals the next joining

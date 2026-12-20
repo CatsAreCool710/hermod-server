@@ -53,7 +53,7 @@ pub(in crate::db::groups::restart) async fn save(
             serde_json::from_slice(row.try_get("evidence")?)?;
         if matches!(
             record.commit.attempt.operation,
-            Operation::Adopt | Operation::Create | Operation::StartOver
+            Operation::Create | Operation::StartOver
         ) {
             break;
         }
@@ -93,7 +93,7 @@ pub(in crate::db::groups::restart) async fn save(
     }
     if saved > 0 {
         for leaf in &live.places {
-            let since = leaf.admitted.unwrap_or_default();
+            let since = leaf.admitted;
             if since >= last {
                 continue;
             }

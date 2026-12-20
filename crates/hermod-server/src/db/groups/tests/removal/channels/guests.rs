@@ -64,7 +64,7 @@ async fn keeping_a_guest_releases_the_time_limit_on_the_signed_place() -> anyhow
     let sign = |secret: &AccountSecret| {
         secret.sign_channel_action(
             &guest.room,
-            (&join.actor().group.group, join.actor().admitted.unwrap()),
+            (&join.actor().group.group, join.actor().admitted),
             &guest.address,
             ActionKind::KeepGuest,
             at,
@@ -198,7 +198,7 @@ async fn a_late_departure_needs_the_exact_admission_after_the_account_leaves() -
             .is_none()
     );
     let mut reused = place.clone();
-    reused.admitted = Some(place.admitted.unwrap() + 1);
+    reused.admitted = place.admitted + 1;
     assert!(
         db.departure(&reused, departure.clone(), bo.user, HOST)
             .await?

@@ -220,7 +220,7 @@ async fn exercise(scenario: Scenario) -> anyhow::Result<Option<Departed>> {
         revision: 1,
         control_revision: 0,
     };
-    let first = [kim.slot.admission(0, Some(0))?];
+    let first = [kim.slot.admission(0, 0)?];
     let base = Base {
         channel: &channel,
         at: &at,
@@ -291,7 +291,7 @@ async fn exercise(scenario: Scenario) -> anyhow::Result<Option<Departed>> {
             .is_none()
     );
     let mut other = place.clone();
-    other.admitted = Some(0);
+    other.admitted = 0;
     assert!(
         db.departure(&other, signed.clone(), bo.user, HOST)
             .await?
@@ -734,7 +734,7 @@ async fn a_directory_change_covers_offline_places_and_withdraws_only_its_own_cau
         revision: 1,
         control_revision: 0,
     };
-    let first = [kim.slot.admission(0, Some(0))?];
+    let first = [kim.slot.admission(0, 0)?];
     let place = &first[0];
     let base = Base {
         channel: &channel,
