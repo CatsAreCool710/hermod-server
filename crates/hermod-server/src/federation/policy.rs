@@ -24,17 +24,24 @@ pub(crate) struct Policy {
     pub(crate) file_changed: Option<SystemTime>,
 }
 
+/// A canonical peer name and every parent at a complete label boundary.
+pub fn block_domains(domain: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(domain), |s| {
+        s.split_once('.').map(|(_, parent)| parent)
+    })
+}
+
 impl Policy {
     /// Whether this server talks to `domain`. A blocked domain never is,
     /// whatever else says.
     pub(crate) fn allows(&self, domain: &str) -> bool {
-        !self.block.contains(domain) && (!self.allowlist || self.allow.contains(domain))
+        !self.blocks(domain) && (!self.allowlist || self.allow.contains(domain))
     }
 
     /// Whether `domain` is blocked, which nothing lifts but taking it
     /// off the list that blocks it.
     pub(crate) fn blocks(&self, domain: &str) -> bool {
-        self.block.contains(domain)
+        block_domains(domain).any(|name| self.block.contains(name))
     }
 
     /// Whether the operator cut off the account at `address`, given as
@@ -100,6 +107,38 @@ pub(crate) async fn load(db: &Db, section: &FederationSection) -> anyhow::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn federation_blocks_cover_descendants_at_label_boundaries_only() -> anyhow::Result<()> {
+        let db = Db::open_in_memory().await?;
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), "File.Example.Net\n")?;
+        let mut section = FederationSection {
+            block: vec!["config.example.net".into()],
+            block_file: Some(file.path().to_owned()),
+            allow: vec!["deep.a.config.example.net".into(), "example.org".into()],
+            ..Default::default()
+        };
+        db.set_federation_policy("cli.example.net", true).await?;
+        let policy = load(&db, &section).await?;
+        for source in ["cli", "config", "file"] {
+            for prefix in ["", "a.", "deep.a."] {
+                let name = format!("{prefix}{source}.example.net");
+                assert!(policy.blocks(&name));
+                assert!(!policy.allows(&name));
+            }
+            assert!(policy.allows(&format!("other{source}.example.net")));
+        }
+        assert!(policy.allows("example.net"));
+        assert!(!db.allow_unless_blocked("child.cli.example.net").await?);
+        assert!(db.allow_unless_blocked("othercli.example.net").await?);
+        section.mode = FederationMode::Allowlist;
+        let policy = load(&db, &section).await?;
+        assert!(policy.allows("example.org"));
+        assert!(!policy.allows("child.example.org"));
+        assert!(!policy.allows("deep.a.config.example.net"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn blocks_win_and_an_allowlist_takes_only_what_it_lists() {

@@ -3621,6 +3621,45 @@ async fn an_account_the_operator_cut_off_leaves_no_notes_and_opens_no_rooms() {
 }
 
 #[tokio::test]
+async fn blocking_a_parent_closes_the_child_link_and_drops_its_queue() {
+    const CHILD: &str = "chat.example.net";
+    let (org, net) = (place().await, place().await);
+    let mut a = config(ORG, &org.base, &[(CHILD, &net.base)]);
+    let mut b = config(CHILD, &net.base, &[(ORG, &org.base)]);
+    a.federation.limits.new_peer_percent = 100;
+    b.federation.limits.new_peer_percent = 100;
+    let org = serve(ORG, org, a).await;
+    let net = serve(CHILD, net, b).await;
+    // A fresh link first asks where it should resume. Keep this request
+    // in flight so there is a real queued delivery at the time of the block.
+    let room = RoomKey::random().id();
+    let item = serde_json::to_vec(&hermod_proto::federation::DeliveryItem::Gap { from: 1, to: 2 })
+        .unwrap();
+    org.db
+        .queue_delivery(&[CHILD.to_owned()], &room, crate::history::now(), &item)
+        .await
+        .unwrap();
+    let mut follower = link(&net, ORG).await;
+    assert!(
+        matches!(heard(&mut follower).await,Some(LinkFrame::Deliver{deliveries}) if deliveries.is_empty())
+    );
+    assert_eq!(org.db.deliveries_waiting(CHILD).await.unwrap().0, 1);
+    org.db
+        .set_federation_policy("example.net", true)
+        .await
+        .unwrap();
+    eventually("the parent block covers its child", || async {
+        org.federation().await.blocks(CHILD)
+    })
+    .await;
+    assert_eq!(heard(&mut follower).await, None);
+    eventually("the child queue is dropped", || async {
+        org.db.deliveries_waiting(CHILD).await.unwrap().0 == 0
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn blocking_a_server_closes_its_link_and_drops_what_waited_for_it() {
     let (org, net) = two(|_, section| section.limits.new_peer_percent = 100).await;
     let key = RoomKey::random();

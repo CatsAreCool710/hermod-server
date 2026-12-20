@@ -699,6 +699,11 @@ turn it on: it says what other servers learn, and what to add to nginx.
   ships. While it is set, the server writes a warning to its log each
   time it starts.
 
+A block in the configuration, the block file or the command line covers
+the named domain and every subdomain. Blocking `chat.example.net` also
+blocks `a.chat.example.net` and leaves `otherchat.example.net` alone.
+An allow entry applies only to its exact domain. A block always wins.
+
 A domain in `allow`, `block` and the block file is a name such as
 `example.net`. It is not an IP address, and it has no port. A server
 whose own `[server] domain` has a port cannot federate, unless it is a

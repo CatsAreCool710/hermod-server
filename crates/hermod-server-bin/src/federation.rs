@@ -190,6 +190,16 @@ async fn listed(db: &Db, section: &FederationSection) -> anyhow::Result<BTreeMap
     Ok(all)
 }
 
+/// Report inherited blocks even when the child is allowed explicitly.
+fn inherited(lists: &BTreeMap<String, Listed>, domain: &str) -> Option<String> {
+    hermod_server::federation::block_domains(domain)
+        .skip(1)
+        .find_map(|parent| {
+            let places = &lists.get(parent)?.blocked;
+            (!places.is_empty()).then(|| format!("by {parent} {}", places.join(" and ")))
+        })
+}
+
 pub async fn command(
     cmd: FederationCommand,
     db: &Db,
@@ -216,27 +226,22 @@ pub async fn command(
             db.set_federation_policy(&domain, true).await?;
             db.set_block_reason(&domain, reason.as_deref()).await?;
             say!(
-                "Blocked {domain}. Its requests are refused and none are sent to it. A running server follows within seconds."
+                "Blocked {domain}. The block includes every subdomain and applies in both directions. A running server follows within seconds."
             );
         }
         FederationCommand::Allow { domain } => {
             let domain = domain_of(&domain)?;
             let lists = listed(db, section).await?;
-            let elsewhere: Vec<&str> = lists
-                .get(&domain)
-                .map(|l| {
-                    l.blocked
-                        .iter()
-                        .copied()
-                        .filter(|place| *place != "with the command line")
-                        .collect()
-                })
-                .unwrap_or_default();
-            db.set_federation_policy(&domain, false).await?;
-            if !elsewhere.is_empty() {
+            if let Some(parent) = inherited(&lists, &domain) {
+                bail!("{domain} is blocked {parent}. Remove that block first.");
+            }
+            if !db.allow_unless_blocked(&domain).await? {
+                bail!("{domain} is blocked. Remove the block before allowing the server.");
+            }
+            if let Some(entry) = lists.get(&domain).filter(|l| !l.blocked.is_empty()) {
                 say!(
-                    "Allowed {domain} with the command line, but it is still blocked {}. A block wins: take it out there too.",
-                    elsewhere.join(" and ")
+                    "Allowed {domain} with the command line, but it is still blocked {}.",
+                    entry.blocked.join(" and ")
                 );
             } else if section.mode == FederationMode::Open {
                 say!(
@@ -284,6 +289,9 @@ pub async fn command(
                     "{domain} is blocked {}. Take it out there; the command line cannot.",
                     elsewhere.join(" and ")
                 );
+            }
+            if let Some(parent) = inherited(&lists, &domain) {
+                bail!("{domain} is still blocked {parent}. Remove that block separately.");
             }
             if !cleared {
                 bail!("{domain} was neither blocked nor allowed with the command line.");
@@ -530,7 +538,7 @@ async fn list(db: &Db, section: &FederationSection, config_path: &Path) -> anyho
         say!("Blocked accounts: {}.", accounts.join(", "));
     }
 
-    let mut lists = listed(db, section).await?;
+    let lists = listed(db, section).await?;
     let peers = db.federation_peers().await?;
     if peers.is_empty() && lists.is_empty() {
         say!("No other server has been talked to, allowed or blocked.");
@@ -538,8 +546,14 @@ async fn list(db: &Db, section: &FederationSection, config_path: &Path) -> anyho
     }
     let hour = now / 3600;
     for peer in &peers {
-        let list = lists.remove(&peer.domain).unwrap_or_default();
-        let standing = standing(&list, section);
+        let standing = inherited(&lists, &peer.domain)
+            .map(|why| format!("blocked {why}"))
+            .unwrap_or_else(|| {
+                standing(
+                    lists.get(&peer.domain).unwrap_or(&Listed::default()),
+                    section,
+                )
+            });
         let keys = match peer.key_ids() {
             ids if ids.is_empty() => "Its keys are not known yet.".to_string(),
             ids => format!("Its keys: {}.", ids.join(", ")),
@@ -575,7 +589,12 @@ async fn list(db: &Db, section: &FederationSection, config_path: &Path) -> anyho
         );
     }
     for (domain, list) in &lists {
-        say!("{domain}: {}. Never talked to.", standing(list, section));
+        if !peers.iter().any(|p| &p.domain == domain) {
+            let status = inherited(&lists, domain)
+                .map(|why| format!("blocked {why}"))
+                .unwrap_or_else(|| standing(list, section));
+            say!("{domain}: {status}. Never talked to.");
+        }
     }
     Ok(())
 }
