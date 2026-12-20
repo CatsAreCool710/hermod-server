@@ -2985,6 +2985,18 @@ async fn a_hub_whose_numbers_fell_behind_still_delivers() {
     assert!(started > 1_700_000_000_000_000, "{started}");
     queue(1, b"one").await;
     assert!(org.db.waiting_deliveries(NET, 10).await.unwrap()[0].id > started);
+
+    // A follower cannot push the numbers to their end: one that says
+    // it has deliveries from the future is not believed, and what
+    // waits for it stays.
+    // Check before the first valid request starts the delivery worker.
+    let before = org.db.newest_delivery().await.unwrap();
+    assert!(since(u64::MAX / 4).await.is_err());
+    assert_eq!(org.db.newest_delivery().await.unwrap(), before);
+    let waiting = org.db.waiting_deliveries(NET, 10).await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].id, before);
+
     // Starting again never lowers the numbers.
     org.db.number_deliveries_from(5).await.unwrap();
     assert!(org.db.newest_delivery().await.unwrap() > started);
@@ -3026,15 +3038,6 @@ async fn a_hub_whose_numbers_fell_behind_still_delivers() {
         net.db.delivered_through(ORG).await.unwrap() > ahead + 1
     })
     .await;
-
-    // A follower cannot push the numbers to their end: one that says
-    // it has deliveries from the future is not believed, and what
-    // waits for it stays.
-    queue(4, b"four").await;
-    let before = org.db.newest_delivery().await.unwrap();
-    assert!(since(u64::MAX / 4).await.is_err());
-    assert_eq!(org.db.newest_delivery().await.unwrap(), before);
-    assert_eq!(org.db.waiting_deliveries(NET, 10).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
