@@ -1410,46 +1410,40 @@ async fn for_hub(
         }
         // Push watches are this server's alone: the hub says when
         // someone starts talking, and this server pushes.
-        RoomRequest::Watch {
-            room,
-            watch,
-            endpoint,
-            p256dh,
-            auth,
-        } => match rooms::checked_watch(state, user_id, &watch, &endpoint, &p256dh, &auth) {
-            Ok((p256dh, auth)) => {
-                if db
-                    .watch_hub_room(&room, hub, &watch, &endpoint, (&p256dh, &auth))
-                    .await?
-                {
-                    // Set while listening: no pushes until it leaves.
-                    let mut following = federation.follow.state.lock();
-                    if following.hub_of(conn, &room).is_some() {
-                        following
-                            .watching
-                            .entry(conn)
-                            .or_default()
-                            .insert(hub_key(&room, hub), watch);
+        RoomRequest::Watch { room, watch } => {
+            match rooms::checked_watch(state, user_id, conn, &watch) {
+                Ok(login) => {
+                    if db.watch_hub_room(&room, hub, &watch, login).await? {
+                        // Set while listening: no pushes until it leaves.
+                        let mut following = federation.follow.state.lock();
+                        if following.hub_of(conn, &room).is_some() {
+                            following
+                                .watching
+                                .entry(conn)
+                                .or_default()
+                                .insert(hub_key(&room, hub), watch);
+                        }
+                    } else {
+                        send(RoomEvent::Error {
+                            press: None,
+                            room: None,
+                            request: None,
+                            message: rooms::NO_MORE_WATCHES.into(),
+                        });
                     }
-                } else {
-                    send(RoomEvent::Error {
-                        press: None,
-                        room: None,
-                        request: None,
-                        message: rooms::NO_MORE_WATCHES.into(),
-                    });
                 }
+                Err(message) => send(RoomEvent::Error {
+                    press: None,
+                    room: None,
+                    request: None,
+                    message,
+                }),
             }
-            Err(message) => send(RoomEvent::Error {
-                press: None,
-                room: None,
-                request: None,
-                message,
-            }),
-        },
+        }
         RoomRequest::Unwatch { room, watch } => {
             let key = hub_key(&room, hub);
-            db.unwatch(&key, &watch).await?;
+            let login = state.rooms.lock().saved_login(conn);
+            db.unwatch_login(&key, &watch, login).await?;
             let mut following = federation.follow.state.lock();
             if let Some(watching) = following.watching.get_mut(&conn) {
                 watching.remove(&key);

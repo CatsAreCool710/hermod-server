@@ -1164,6 +1164,7 @@ pub(crate) async fn run_session(
             user_id,
             key_device.clone(),
         );
+        rooms.set_saved_login(room_conn, device_token);
         if idle.is_none() {
             rooms.set_quic(room_conn);
         }

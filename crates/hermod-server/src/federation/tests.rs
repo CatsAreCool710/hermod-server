@@ -3206,11 +3206,25 @@ async fn a_wake_is_taken_only_from_the_server_that_hosts_the_room() {
     let elsewhere = RoomKey::random().id();
     let never = RoomKey::random().id();
     let at = crate::history::now();
+    let user = net.db.create_user("Ana", "test password").await.unwrap().id;
+    let kind = crate::db::TokenKind::Device;
+    let token = net.db.issue_token(user, kind, "Phone").await.unwrap();
+    let id = net
+        .db
+        .use_token(&token, kind)
+        .await
+        .unwrap()
+        .unwrap()
+        .token_id;
+    net.db
+        .set_push(id, &endpoint, p256dh.as_bytes(), &auth)
+        .await
+        .unwrap();
     for (room, hub) in [(&theirs, ORG), (&elsewhere, COM)] {
         net.db.opened_hub_room(room, hub, at).await.unwrap();
         assert!(
             net.db
-                .watch_hub_room(room, hub, "watch-1", &endpoint, (p256dh.as_bytes(), &auth))
+                .watch_hub_room(room, hub, "watch-1", id)
                 .await
                 .unwrap()
         );

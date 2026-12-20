@@ -768,29 +768,9 @@ impl Db {
         room: &str,
         hub: &str,
         watch: &str,
-        endpoint: &str,
-        keys: (&[u8], &[u8]),
+        token_id: i64,
     ) -> anyhow::Result<bool> {
-        let done = sqlx::query(
-            "INSERT INTO room_watches (room_id, watch, endpoint, p256dh, auth, refreshed_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, unixepoch()
-             WHERE EXISTS (SELECT 1 FROM hub_rooms WHERE room = ?7 AND hub = ?8)
-               AND ((SELECT COUNT(*) FROM room_watches WHERE room_id = ?1) < ?6
-                    OR EXISTS (SELECT 1 FROM room_watches WHERE room_id = ?1 AND watch = ?2))
-             ON CONFLICT (room_id, watch) DO UPDATE SET endpoint = excluded.endpoint, p256dh = excluded.p256dh, auth = excluded.auth,
-                    refreshed_at = excluded.refreshed_at",
-        )
-        .bind(hub_key(room, hub))
-        .bind(watch)
-        .bind(endpoint)
-        .bind(keys.0)
-        .bind(keys.1)
-        .bind(super::MAX_WATCHES_PER_ROOM)
-        .bind(room)
-        .bind(hub)
-        .execute(&self.pool)
-        .await?;
-        Ok(done.rows_affected() > 0)
+        self.set_watch(room, watch, token_id, Some(hub)).await
     }
 
     /// This server's number for the item the hub numbered `hub_seq`.

@@ -233,6 +233,10 @@ fn let_in_request(key: &RoomKey) -> RoomRequest {
 impl Person {
     /// Logs in as `name` on `server` with device `device`.
     async fn login(server: &Server, name: &str, device: &str) -> Person {
+        Self::login_with(server, name, device, None).await
+    }
+
+    async fn login_with(server: &Server, name: &str, device: &str, save: Option<String>) -> Person {
         // Each frame goes when it is sent, as an app's do: not held back
         // to go with the next.
         let (ws, _) = connect_async_with_config(&server.url, None, true)
@@ -259,7 +263,7 @@ impl Person {
                 username: name.into(),
                 request,
                 protocol: PROTOCOL_VERSION,
-                device: None,
+                device: save,
                 key_device: Some(device.into()),
             })
             .await;
@@ -2194,12 +2198,14 @@ async fn talk_on_another_server_wakes_a_sleeping_device() {
     let secret = p256::SecretKey::from_slice(&[7u8; 32]).unwrap();
     let p256dh = URL_SAFE_NO_PAD.encode(secret.public_key().to_sec1_point(false).as_bytes());
     let auth = [9u8; 16];
-    let mut phone = Person::login(net, "Sam", "sam-phone").await;
+    let mut phone = Person::login_with(net, "Sam", "sam-phone", Some("Phone".into())).await;
     phone.open(&key, Some(ORG)).await;
     // Each device has a push address of its own at the service.
-    let watch = |id: &str, endpoint: &str| RoomRequest::Watch {
+    let watch = |id: &str| RoomRequest::Watch {
         room: room.clone(),
         watch: id.into(),
+    };
+    let subscribe = |endpoint: &str| ClientMessage::PushSubscribe {
         endpoint: endpoint.into(),
         p256dh: p256dh.clone(),
         auth: URL_SAFE_NO_PAD.encode(auth),
@@ -2212,7 +2218,8 @@ async fn talk_on_another_server_wakes_a_sleeping_device() {
             .unwrap()
             .len()
     };
-    phone.ask(watch("watch-1", &endpoint)).await;
+    phone.send(subscribe(&endpoint)).await;
+    phone.ask(watch("watch-1")).await;
     for _ in 0..100 {
         if watches().await == 1 {
             break;
@@ -2237,9 +2244,10 @@ async fn talk_on_another_server_wakes_a_sleeping_device() {
     // Another device on Sam's server, with a watch of its own, keeps
     // the link up; the phone goes to sleep. Talk wakes the phone,
     // naming only the room, and not the device that listens.
-    let mut ana = Person::login(net, "Ana", "ana-device").await;
+    let mut ana = Person::login_with(net, "Ana", "ana-device", Some("Phone".into())).await;
     ana.open(&key, Some(ORG)).await;
-    ana.ask(watch("watch-2", &ana_endpoint)).await;
+    ana.send(subscribe(&ana_endpoint)).await;
+    ana.ask(watch("watch-2")).await;
     for _ in 0..100 {
         if watches().await == 2 {
             break;
@@ -2340,9 +2348,11 @@ async fn a_hub_that_floods_wakes_wakes_each_device_once() {
     let (base, mut pushed) = push_service_by_name().await;
     let secret = p256::SecretKey::from_slice(&[7u8; 32]).unwrap();
     let p256dh = URL_SAFE_NO_PAD.encode(secret.public_key().to_sec1_point(false).as_bytes());
-    let watch = |key: &RoomKey, id: &str, device: &str| RoomRequest::Watch {
+    let watch = |key: &RoomKey, id: &str| RoomRequest::Watch {
         room: key.id(),
         watch: id.into(),
+    };
+    let subscribe = |device: &str| ClientMessage::PushSubscribe {
         endpoint: format!("{base}{device}"),
         p256dh: p256dh.clone(),
         auth: URL_SAFE_NO_PAD.encode([9u8; 16]),
@@ -2351,14 +2361,16 @@ async fn a_hub_that_floods_wakes_wakes_each_device_once() {
         let filed = hermod_server::db::hub_key(&key.id(), ORG);
         async move { net.db.watches(&filed).await.unwrap().len() }
     };
-    let mut phone = Person::login(net, "Sam", "sam-phone").await;
-    let mut ana = Person::login(net, "Ana", "ana-device").await;
+    let mut phone = Person::login_with(net, "Sam", "sam-phone", Some("Phone".into())).await;
+    let mut ana = Person::login_with(net, "Ana", "ana-device", Some("Phone".into())).await;
     phone.open(&one, Some(ORG)).await;
     phone.open(&two, Some(ORG)).await;
     ana.open(&one, Some(ORG)).await;
-    phone.ask(watch(&one, "phone-1", "phone")).await;
-    phone.ask(watch(&two, "phone-2", "phone")).await;
-    ana.ask(watch(&one, "ana-1", "ana")).await;
+    phone.send(subscribe("phone")).await;
+    ana.send(subscribe("ana")).await;
+    phone.ask(watch(&one, "phone-1")).await;
+    phone.ask(watch(&two, "phone-2")).await;
+    ana.ask(watch(&one, "ana-1")).await;
     for _ in 0..100 {
         if watches(&one).await == 2 && watches(&two).await == 1 {
             break;

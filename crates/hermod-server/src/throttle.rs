@@ -26,9 +26,8 @@ const DELIVERY_PAIR_BURST: u32 = 20;
 const DELIVERIES_PER_MINUTE: u32 = 60;
 const DELIVERY_BURST: u32 = 100;
 
-/// Push watches one account may set per hour, after a burst. Watches are
-/// stored without their account, so this is how many it may set, not how
-/// many it has.
+/// Push watches one account may set per hour, after a burst. Each saved
+/// login can have at most one watch per room.
 const WATCHES_PER_HOUR: u32 = 600;
 const WATCH_BURST: u32 = 600;
 

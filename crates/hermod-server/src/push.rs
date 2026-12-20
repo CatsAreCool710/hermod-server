@@ -1,10 +1,9 @@
 //! Push notifications for devices that are not connected, through
 //! UnifiedPush (or any Web Push endpoint).
 //!
-//! A phone that sleeps keeps no connection open. There are two kinds of
-//! subscription: a logged-in device's, which hears only that its inbox has
-//! something (`Inbox`), and watches on rooms, which hear only that someone
-//! talks in that room (`Talk`). Watches are stored without the account.
+//! A saved login has one subscription for the inbox and every room it
+//! watches. Only the home server keeps the address and keys. It receives
+//! a room wake from a remote host and skips devices already listening.
 //! The event is encrypted to the device
 //! (RFC 8291), so the push service in between learns only that something
 //! arrived, and requests are signed with the server's VAPID key (RFC 8292).
@@ -192,6 +191,9 @@ impl Push {
         p256dh: &str,
         auth: &str,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        if endpoint.len() > 1024 {
+            return Err("That notification subscription is too long.".into());
+        }
         check_endpoint(endpoint, self.allow_local)?;
         let p256dh =
             hermod_proto::from_b64(p256dh).ok_or_else(|| "Invalid push key.".to_string())?;
@@ -277,8 +279,8 @@ impl Push {
     ) {
         let request = match self.build(target, event, ttl) {
             Ok(r) => r,
-            Err(e) => {
-                tracing::warn!("could not make a push message: {e:#}");
+            Err(_) => {
+                tracing::warn!("could not make a push message");
                 return;
             }
         };
@@ -297,17 +299,14 @@ impl Push {
             }
             Ok(res) if matches!(res.status().as_u16(), 404 | 410) => {
                 tracing::debug!("push endpoint is gone; dropping it");
-                let removed = match &target.to {
-                    PushTo::Device(token_id) => db.remove_push(*token_id).await,
-                    PushTo::Watch { room, watch } => db.unwatch(room, watch).await,
-                };
+                let removed = db.push_gone(target).await;
                 if let Err(e) = removed {
                     tracing::error!("dropping a push subscription: {e:#}");
                 }
             }
             Ok(res) => tracing::warn!(status = %res.status(), urgency, "push refused"),
             // The error's text would name the endpoint, which is a secret.
-            Err(e) => tracing::warn!("push failed: {}", e.without_url()),
+            Err(_) => tracing::warn!("push failed"),
         }
     }
 

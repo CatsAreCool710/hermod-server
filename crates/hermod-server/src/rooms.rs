@@ -50,9 +50,6 @@ use hermod_proto::moderation::MAX_POLICY_BYTES;
 /// Longest push watch name: they are random ids.
 pub(crate) const MAX_WATCH: usize = 64;
 
-/// Longest push endpoint URL.
-const MAX_ENDPOINT: usize = 1024;
-
 /// After the server cuts a turn for running too long, the same connection
 /// waits this long before it may take the floor again, so others get a go.
 const FLOOR_COOLDOWN: Duration = Duration::from_secs(3);
@@ -120,6 +117,7 @@ pub(crate) mod binding;
 pub(crate) mod nomination;
 
 struct RoomConn {
+    saved_login: Option<i64>,
     /// The follower's login is a hint until the challenge succeeds.
     remote_login: Option<Box<hermod_proto::binding::RemoteLogin>>,
     /// The login's registered device, never taken from a room request.
@@ -430,6 +428,7 @@ impl Rooms {
             self.next_conn,
             RoomConn {
                 remote_login: None,
+                saved_login: None,
                 key_device,
                 binding: binding::Binding::default(),
                 tx,
@@ -1229,6 +1228,16 @@ impl Rooms {
                 retention,
             },
         );
+    }
+
+    pub fn set_saved_login(&mut self, conn: RoomConnId, login: Option<i64>) {
+        if let Some(c) = self.conns.get_mut(&conn) {
+            c.saved_login = login;
+        }
+    }
+
+    pub fn saved_login(&self, conn: RoomConnId) -> Option<i64> {
+        self.conns.get(&conn)?.saved_login
     }
 
     /// Whose account a connection is.
@@ -2210,30 +2219,27 @@ async fn local_on_staff(state: &AppState, admins: &[Admin]) -> anyhow::Result<Op
 pub(crate) const NO_MORE_WATCHES: &str =
     "That conversation cannot take more notification subscriptions.";
 
-/// Checks the push subscription a device asks to watch a room with:
-/// that this server pushes, the subscription's size and keys, and how
-/// fast the account sets watches. Returns the subscription's keys, or
-/// what to tell the device.
+/// Only a local connection with a saved login can set a watch.
 pub(crate) fn checked_watch(
     state: &AppState,
     user_id: i64,
+    conn: RoomConnId,
     watch: &str,
-    endpoint: &str,
-    p256dh: &str,
-    auth: &str,
-) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let Some(push) = &state.push else {
+) -> Result<i64, String> {
+    if state.push.is_none() {
         return Err("This server does not send push notifications.".into());
-    };
-    if watch.len() > MAX_WATCH || endpoint.len() > MAX_ENDPOINT {
-        return Err("That notification subscription is too long.".into());
     }
-    // Watches are stored without their account, so it is how fast one
-    // may set them that is limited, not how many it has.
+    if watch.is_empty() || watch.len() > MAX_WATCH {
+        return Err("Invalid watch name.".into());
+    }
     if !state.throttle.watch(user_id) {
         return Err("Too many notification subscriptions. Try again later.".into());
     }
-    push.check(endpoint, p256dh, auth)
+    state
+        .rooms
+        .lock()
+        .saved_login(conn)
+        .ok_or_else(|| "Stay logged in on this device to get push notifications.".into())
 }
 
 /// Why a request another server passes on is not taken, if it is not.
@@ -4732,13 +4738,7 @@ async fn handle_inner(
             drop_untaken(state, &room, &rules).await?;
             drop_emptied(state, &room).await?;
         }
-        RoomRequest::Watch {
-            room,
-            watch,
-            endpoint,
-            p256dh,
-            auth,
-        } => {
+        RoomRequest::Watch { room, watch } => {
             if !open(&room) {
                 send(RoomEvent::Error {
                     press: None,
@@ -4748,9 +4748,9 @@ async fn handle_inner(
                 });
                 return Ok(());
             }
-            match checked_watch(state, user_id, &watch, &endpoint, &p256dh, &auth) {
-                Ok((p256dh, auth)) => {
-                    if db.watch(&room, &watch, &endpoint, &p256dh, &auth).await? {
+            match checked_watch(state, user_id, conn, &watch) {
+                Ok(login) => {
+                    if db.watch(&room, &watch, login).await? {
                         // Set while listening: no pushes until it leaves.
                         state.rooms.lock().listen(conn, &room, Some(watch));
                     } else {
@@ -4772,7 +4772,8 @@ async fn handle_inner(
         }
         RoomRequest::Unwatch { room, watch } => {
             if open(&room) {
-                db.unwatch(&room, &watch).await?;
+                let login = state.rooms.lock().saved_login(conn);
+                db.unwatch_login(&room, &watch, login).await?;
                 state.rooms.lock().listen(conn, &room, None);
             }
         }

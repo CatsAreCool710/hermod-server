@@ -97,8 +97,8 @@ pub struct PushTarget {
 pub enum PushTo {
     /// A logged-in device, by its device token: for its inbox.
     Device(i64),
-    /// A watch on a room, stored without the account.
-    Watch { room: String, watch: String },
+    /// Rate limit each room separately for the saved login.
+    Watch { room: String, token_id: i64 },
 }
 
 /// Most notes an inbox holds before new ones are turned away.
@@ -1458,6 +1458,17 @@ impl Db {
             .bind(token_id)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    /// A late failure from a retired endpoint must not remove its replacement.
+    pub async fn push_gone(&self, target: &PushTarget) -> anyhow::Result<()> {
+        let token_id = match target.to {
+            PushTo::Device(id) | PushTo::Watch { token_id: id, .. } => id,
+        };
+        sqlx::query("DELETE FROM push_subscriptions WHERE token_id=? AND endpoint=? AND p256dh=? AND auth=?")
+            .bind(token_id).bind(&target.endpoint).bind(&target.p256dh).bind(&target.auth)
+            .execute(&self.pool).await?;
         Ok(())
     }
 
@@ -3158,34 +3169,50 @@ impl Db {
 
     // --- room push watches ----------------------------------------------
 
-    pub async fn watch(
+    pub async fn watch(&self, room: &str, watch: &str, token_id: i64) -> anyhow::Result<bool> {
+        self.set_watch(room, watch, token_id, None).await
+    }
+
+    /// Both local and hosted rooms use the saved login's one subscription.
+    /// Check the room, subscription, ownership and limit in the same write.
+    async fn set_watch(
         &self,
         room: &str,
         watch: &str,
-        endpoint: &str,
-        p256dh: &[u8],
-        auth: &[u8],
+        token_id: i64,
+        hub: Option<&str>,
     ) -> anyhow::Result<bool> {
-        // Only for a room that exists, and a few per room: a watch costs a
-        // push for every talk turn.
+        let key = hub.map(|host| hub_key(room, host));
         let done = sqlx::query(
-            "INSERT INTO room_watches (room_id, watch, endpoint, p256dh, auth, refreshed_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, unixepoch()
-             WHERE EXISTS (SELECT 1 FROM rooms WHERE id = ?1)
+            "INSERT INTO room_watches (room_id, watch, token_id, refreshed_at)
+             SELECT ?1, ?2, ?3, unixepoch()
+             WHERE EXISTS (SELECT 1 FROM push_subscriptions WHERE token_id = ?3)
+               AND ((?4 IS NULL AND EXISTS (SELECT 1 FROM rooms WHERE id = ?1))
+                 OR EXISTS (SELECT 1 FROM hub_rooms WHERE room = ?5 AND hub = ?4))
+               AND NOT EXISTS (SELECT 1 FROM room_watches WHERE room_id = ?1 AND watch = ?2 AND token_id <> ?3)
                AND ((SELECT COUNT(*) FROM room_watches WHERE room_id = ?1) < ?6
-                    OR EXISTS (SELECT 1 FROM room_watches WHERE room_id = ?1 AND watch = ?2))
-             ON CONFLICT (room_id, watch) DO UPDATE SET endpoint = excluded.endpoint, p256dh = excluded.p256dh, auth = excluded.auth,
-                    refreshed_at = excluded.refreshed_at",
+                 OR EXISTS (SELECT 1 FROM room_watches WHERE room_id = ?1 AND token_id = ?3))
+             ON CONFLICT (token_id, room_id) DO UPDATE SET watch = excluded.watch, refreshed_at = excluded.refreshed_at",
         )
-        .bind(room)
-        .bind(watch)
-        .bind(endpoint)
-        .bind(p256dh)
-        .bind(auth)
-        .bind(MAX_WATCHES_PER_ROOM)
-        .execute(&self.pool)
-        .await?;
+        .bind(key.as_deref().unwrap_or(room))
+        .bind(watch).bind(token_id).bind(hub).bind(room).bind(MAX_WATCHES_PER_ROOM)
+        .execute(&self.pool).await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    pub async fn unwatch_login(
+        &self,
+        room: &str,
+        watch: &str,
+        token_id: Option<i64>,
+    ) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM room_watches WHERE room_id = ? AND watch = ? AND token_id = ?")
+            .bind(room)
+            .bind(watch)
+            .bind(token_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn unwatch(&self, room: &str, watch: &str) -> anyhow::Result<()> {
@@ -3199,11 +3226,16 @@ impl Db {
 
     /// Where to push about a room: (watch id, target).
     pub async fn watches(&self, room: &str) -> anyhow::Result<Vec<(String, PushTarget)>> {
-        let rows =
-            sqlx::query("SELECT watch, endpoint, p256dh, auth FROM room_watches WHERE room_id = ?")
-                .bind(room)
-                .fetch_all(&self.pool)
-                .await?;
+        let rows = sqlx::query(
+            "SELECT w.watch, w.token_id, p.endpoint, p.p256dh, p.auth FROM room_watches w
+                JOIN push_subscriptions p ON w.token_id = p.token_id
+                JOIN tokens t ON t.id = w.token_id JOIN users u ON u.id = t.user_id
+                WHERE w.room_id = ? AND t.expires_at > unixepoch()
+                AND u.disabled = 0 AND u.suspended_until <= unixepoch()",
+        )
+        .bind(room)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows
             .iter()
             .map(|r| {
@@ -3211,7 +3243,7 @@ impl Db {
                 let target = PushTarget {
                     to: PushTo::Watch {
                         room: room.to_string(),
-                        watch: watch.clone(),
+                        token_id: r.get("token_id"),
                     },
                     endpoint: r.get("endpoint"),
                     p256dh: r.get("p256dh"),
@@ -3477,7 +3509,7 @@ mod tests {
     /// to the schema goes in a new migration, added here.
     #[test]
     fn shipped_migrations_are_never_edited() {
-        const SHIPPED: &[(i64, &str)] = &[(1, "49dbec163fd915e3")];
+        const SHIPPED: &[(i64, &str)] = &[(1, "49dbec163fd915e3"), (2, "889afd57f11c2baa")];
         let found = MIGRATOR
             .iter()
             .map(|m| {
@@ -4088,6 +4120,75 @@ mod tests {
         assert!(db.public_list(0, 10).await.unwrap().is_empty());
     }
 
+    async fn subscribed(db: &Db, user: i64) -> i64 {
+        let token = db
+            .issue_token(user, TokenKind::Device, "Phone")
+            .await
+            .unwrap();
+        let id = db
+            .use_token(&token, TokenKind::Device)
+            .await
+            .unwrap()
+            .unwrap()
+            .token_id;
+        db.set_push(id, "https://push.example.org/1", b"k", b"a")
+            .await
+            .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn a_watch_lives_only_as_long_as_its_saved_subscription() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.create_room("r", b"auth", b"info", &[], false, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let user = db.create_user("Kim", "test password").await.unwrap().id;
+        for action in 0..4 {
+            let login = subscribed(&db, user).await;
+            assert!(db.watch("r", "watch", login).await.unwrap());
+            let old = db.watches("r").await.unwrap().remove(0).1;
+            db.opened_hub_room("remote", "example.net", 1)
+                .await
+                .unwrap();
+            assert!(
+                db.watch_hub_room("remote", "example.net", "remote-watch", login)
+                    .await
+                    .unwrap()
+            );
+            db.set_push(login, "https://push.example.org/2", b"k", b"a")
+                .await
+                .unwrap();
+            db.push_gone(&old).await.unwrap();
+            assert_eq!(
+                db.watches("r").await.unwrap()[0].1.endpoint,
+                "https://push.example.org/2"
+            );
+            assert_eq!(
+                db.watches(&hub_key("remote", "example.net"))
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            match action {
+                0 => db.remove_push(login).await.unwrap(),
+                1 => db.end_login(login).await.unwrap(),
+                2 => assert!(db.revoke_device(user, login).await.unwrap()),
+                _ => assert!(db.delete_user("Kim").await.unwrap()),
+            }
+            assert!(db.watches("r").await.unwrap().is_empty());
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM room_watches")
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+    }
+
     #[tokio::test]
     async fn push_watches_not_set_again_expire() {
         let db = Db::open_in_memory().await.unwrap();
@@ -4095,16 +4196,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            db.watch("r", "old", "https://a.example.org/1", b"k", b"a")
-                .await
-                .unwrap()
-        );
-        assert!(
-            db.watch("r", "new", "https://a.example.org/2", b"k", b"a")
-                .await
-                .unwrap()
-        );
+        let user = db.create_user("Kim", "test password").await.unwrap().id;
+        let old = subscribed(&db, user).await;
+        let new = subscribed(&db, user).await;
+        assert!(db.watch("r", "old", old).await.unwrap());
+        assert!(db.watch("r", "new", new).await.unwrap());
         let age = |watch: &'static str, days: i64| {
             sqlx::query(
                 "UPDATE room_watches SET refreshed_at = unixepoch() - ? * 86400 WHERE watch = ?",
@@ -4116,11 +4212,7 @@ mod tests {
         age("old", WATCH_DAYS + 1).await.unwrap();
         age("new", WATCH_DAYS - 1).await.unwrap();
         // Setting a watch again starts its time over.
-        assert!(
-            db.watch("r", "new", "https://a.example.org/2", b"k", b"a")
-                .await
-                .unwrap()
-        );
+        assert!(db.watch("r", "new", new).await.unwrap());
         age("new", 0).await.unwrap();
         db.sweep().await.unwrap();
         let left: Vec<String> = db

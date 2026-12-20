@@ -4291,7 +4291,7 @@ async fn channels_keep_banned_accounts_out() {
     let (kim, channel) = group::Peer::hiking(&server, &admin).await;
     let room = channel.id();
     let mut kim = kim.person;
-    let mut ana = connect(&server.url, "Ana").await;
+    let mut ana = subscribed_phone(&server.url).await;
     ana.open(&channel).await;
     assert!(matches!(
         recv_room(&mut kim.ws).await,
@@ -4300,17 +4300,9 @@ async fn channels_keep_banned_accounts_out() {
 
     // Ana's phone watches a room with an authenticated group.
     {
-        use base64::Engine;
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use web_push_native::p256;
-        use web_push_native::p256::elliptic_curve::sec1::ToSec1Point;
-        let secret = p256::SecretKey::from_slice(&[7u8; 32]).unwrap();
         let watch = RoomRequest::Watch {
             room: room.clone(),
             watch: "ana-watch".into(),
-            endpoint: "https://push.example.org/up/ana".into(),
-            p256dh: URL_SAFE_NO_PAD.encode(secret.public_key().to_sec1_point(false).as_bytes()),
-            auth: URL_SAFE_NO_PAD.encode([9u8; 16]),
         };
         send_room(&mut ana.ws, watch).await;
     }
@@ -4584,9 +4576,6 @@ async fn sleeping_devices_get_encrypted_push() {
     let watch = RoomRequest::Watch {
         room: room.id(),
         watch: "watch-1".into(),
-        endpoint: endpoint.clone(),
-        p256dh: p256dh.clone(),
-        auth: auth_b64.clone(),
     };
     send_room(&mut phone, watch).await;
 
@@ -12259,28 +12248,45 @@ async fn the_rules_of_a_move_ban_nobody_of_the_movers_rank() {
     quiet(&mut sam.ws).await;
 }
 
-/// A device's push watch names no account, so it is not found when
-/// the account is put out of a channel while the device is away. The
-/// device names it when it comes back to open the room: turned away,
-/// it is not woken about the room any more.
+async fn subscribed_phone(url: &str) -> Person {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use web_push_native::p256;
+    use web_push_native::p256::elliptic_curve::sec1::ToSec1Point;
+    let (mut ws, welcome) = first_reply(
+        url,
+        password_login("Ana", Some("Phone"), Some("ana-device")),
+    )
+    .await;
+    assert!(matches!(welcome, ServerMessage::Welcome { .. }));
+    let challenge = challenge(&mut ws).await;
+    let secret = p256::SecretKey::from_slice(&[7u8; 32]).unwrap();
+    send(
+        &mut ws,
+        ClientMessage::PushSubscribe {
+            endpoint: "https://push.example.org/up/ana".into(),
+            p256dh: URL_SAFE_NO_PAD.encode(secret.public_key().to_sec1_point(false).as_bytes()),
+            auth: URL_SAFE_NO_PAD.encode([9u8; 16]),
+        },
+    )
+    .await;
+    Person {
+        ws,
+        challenge,
+        name: "Ana".into(),
+        secret: None,
+    }
+}
+
+/// A device turned away when it comes back is no longer woken for that room.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_device_that_is_turned_away_is_woken_no_more() {
     let server = start().await;
     server.db.set_admin("Kim", true).await.unwrap();
-    let mut ana = connect(&server.url, "Ana").await;
-    let watch_request = |room: &str, watch: &str| {
-        use base64::Engine;
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use web_push_native::p256;
-        use web_push_native::p256::elliptic_curve::sec1::ToSec1Point;
-        let secret = p256::SecretKey::from_slice(&[7u8; 32]).unwrap();
-        RoomRequest::Watch {
-            room: room.into(),
-            watch: watch.into(),
-            endpoint: format!("https://push.example.org/up/{watch}"),
-            p256dh: URL_SAFE_NO_PAD.encode(secret.public_key().to_sec1_point(false).as_bytes()),
-            auth: URL_SAFE_NO_PAD.encode([9u8; 16]),
-        }
+    let mut ana = subscribed_phone(&server.url).await;
+    let watch_request = |room: &str, watch: &str| RoomRequest::Watch {
+        room: room.into(),
+        watch: watch.into(),
     };
     let watches = |room: &str, most: usize| {
         let (db, room) = (server.db.clone(), room.to_string());
@@ -12318,7 +12324,7 @@ async fn a_device_that_is_turned_away_is_woken_no_more() {
     );
     assert!(server.db.set_restricted("Ana", true).await.unwrap());
     assert_eq!(server.db.watches(&hiking.id()).await.unwrap().len(), 1);
-    let mut ana = connect(&server.url, "Ana").await;
+    let mut ana = subscribed_phone(&server.url).await;
     let open = ana.open_request(&hiking, Some("ana-watch"));
     send_room(&mut ana.ws, open).await;
     wait_room(
@@ -12346,7 +12352,7 @@ async fn a_device_that_is_turned_away_is_woken_no_more() {
     assert!(watches(&room, 1).await, "the watch was not kept");
     drop(ana);
     assert!(server.db.forget_member(&room, ana_id).await.unwrap());
-    let mut ana = connect(&server.url, "Ana").await;
+    let mut ana = subscribed_phone(&server.url).await;
     let open = ana.open_request(&key, Some("ana-watch"));
     send_room(&mut ana.ws, open).await;
     assert!(matches!(

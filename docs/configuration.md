@@ -314,6 +314,11 @@ not connected.
   domain): how push services can reach you, sent with each push
   (RFC 8292). A `mailto:` or `https://` URL.
 
+Only the home server keeps the push address and keys, once per saved
+login. It can link a watch to that login. A remote host sends only the
+room to wake. Unsubscribing, logging out, removing the device or closing
+the account clears the subscription and watches together.
+
 ## `[history]`
 
 The most the server keeps of each conversation's history: text and voice
