@@ -1338,6 +1338,13 @@ fn federation_is_off_until_turned_on() {
     assert!(fails(&config, &["federation", "block", "example.org"]).contains("is this server"));
     assert!(fails(&config, &["federation", "block", "192.0.2.1"]).contains("not a domain"));
     assert!(fails(&config, &["federation", "forget", "example.net"]).contains("Nothing is kept"));
+    ok(&config, &["federation", "block", "example.net"], None);
+    assert!(
+        fails(&config, &["federation", "allow", "chat.example.net"])
+            .contains("blocked by example.net")
+    );
+    assert!(fails(&config, &["federation", "allow", "example.net"]).contains("blocked"));
+    ok(&config, &["federation", "unblock", "example.net"], None);
     let allowed = ok(&config, &["federation", "allow", "example.net"], None);
     assert!(allowed.contains("mode is \"open\""), "{allowed}");
 }

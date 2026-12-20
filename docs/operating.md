@@ -1554,7 +1554,11 @@ conversations your server hosts.
   server takes over: one server orders each conversation, so its group
   cannot split.
 
-When you block a server, the links to and from it close within 5
+A server block covers the domain and every subdomain at whole label
+boundaries. Allow entries are exact. Remove a parent block before
+allowing a child. This rule leaves account and channel blocks unchanged.
+
+For each affected server, links to and from it close within 5
 seconds, what your server held for it is deleted, and your people get
 "Your server does not talk to SERVER" for conversations it hosts. What
 your server keeps of those conversations for your own people stays
@@ -1632,8 +1636,8 @@ your server who look someone up there are told that their server does
 not talk to that server.
 
 - `hermod-server federation block DOMAIN` blocks a server. It says
-  "Blocked DOMAIN. Its requests are refused and none are sent to it. A
-  running server follows within seconds."
+  "Blocked DOMAIN. The block includes every subdomain and applies in both
+  directions. A running server follows within seconds."
 - `hermod-server federation allow DOMAIN` allows a server when the mode
   is `"allowlist"`. If the server is blocked in the config file or the
   block file, it says so: take it out there too.

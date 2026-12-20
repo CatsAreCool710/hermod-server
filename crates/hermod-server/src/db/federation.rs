@@ -283,9 +283,11 @@ impl Db {
     /// the running server has not read yet. False if it is blocked.
     pub async fn allow_unless_blocked(&self, domain: &str) -> anyhow::Result<bool> {
         let done = sqlx::query(
-            "INSERT INTO federation_policy (domain, action) VALUES (?1, 'allow')
-             ON CONFLICT(domain) DO UPDATE SET action = excluded.action
-              WHERE federation_policy.action <> 'block'",
+            "INSERT INTO federation_policy (domain, action)
+             SELECT ?1, 'allow' WHERE NOT EXISTS (
+               SELECT 1 FROM federation_policy WHERE action='block'
+                 AND (domain=?1 OR substr(?1,-length(domain)-1)='.'||domain))
+             ON CONFLICT(domain) DO UPDATE SET action = excluded.action",
         )
         .bind(domain)
         .execute(&self.pool)

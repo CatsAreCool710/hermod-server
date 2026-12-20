@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Federation blocks include every subdomain. An exact allow entry cannot override a block. Existing links close and queued deliveries are dropped.
+
 - When the server refuses a change to a channel's rules or staff, it tells the requesting device which channel and change it refused. The device can then answer a pending request for channel information.
 
 - Gather the database schema into one migration. Databases made before it are not supported: start with a new one.

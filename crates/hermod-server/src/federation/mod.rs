@@ -55,7 +55,7 @@ use crate::history::now;
 pub(crate) use follow::route as route_room;
 pub use keys::{DOCUMENT_MAX_AGE, NEW_KEY_WAIT, rotate as rotate_key, signing as signing_key};
 pub use pair::{did as pair_did, keep_ticket, make_ticket, pair_with};
-pub use policy::read_block_file;
+pub use policy::{block_domains, read_block_file};
 pub(crate) use remote::problem as lookup_problem;
 pub(crate) use routes::routes;
 pub use voice::Voice;
@@ -410,6 +410,8 @@ impl Limits {
         self.hub_events.tidy();
         self.hub_bytes.tidy();
         self.hub_deliveries.tidy();
+        self.link_tree_bytes.tidy();
+        self.hub_tree_bytes.tidy();
     }
 }
 
