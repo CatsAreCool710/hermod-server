@@ -1052,6 +1052,31 @@ impl FileConfig {
         config.keys.check()?;
         let domain = config.server.domain.clone();
         config.federation.check(&domain)?;
+        if config.federation.enabled {
+            let endpoint = crate::federation::endpoint(&config.runtime());
+            let url = url::Url::parse(&endpoint)?;
+            let hosted = |host: &str| {
+                hermod_proto::federation::hosted_by(&domain, host)
+                    || (hermod_proto::federation::is_test_domain(&domain)
+                        && host
+                            .trim_matches(['[', ']'])
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| ip.is_loopback()))
+            };
+            if !url.host_str().is_some_and(hosted)
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                bail!(
+                    "The federation endpoint must use the server domain or one of its subdomains."
+                );
+            }
+            if config.quic.host.as_deref().is_some_and(|h| !hosted(h)) {
+                bail!(
+                    "The federation QUIC host must use the server domain or one of its subdomains."
+                );
+            }
+        }
         if config.server.motd.is_some() && config.server.motd_file.is_some() {
             bail!("server.motd and server.motd_file: set one or the other");
         }
@@ -1585,6 +1610,27 @@ domain = \"example.org\"
 "
             );
             assert!(FileConfig::parse(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn both_federation_transports_must_belong_to_the_account_domain() {
+        for (web, voice, ok) in [
+            ("example.org", "voice.example.org", true),
+            ("chat.example.org", "example.net", false),
+            ("otherexample.org", "example.org", false),
+        ] {
+            let file = format!(
+                r#"[server]
+domain = "example.org"
+[federation]
+enabled = true
+endpoint = "https://{web}/s2s/1"
+[quic]
+host = "{voice}"
+"#
+            );
+            assert_eq!(FileConfig::parse(&file).is_ok(), ok);
         }
     }
 

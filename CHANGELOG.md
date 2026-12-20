@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Sign the destination of every federation request and verify signed lookup answers against the request nonce. Enforce the same key pins and revocations for control records, requests and answers. Limit federation hosts to the account domain and its subdomains.
+
 - Remove pre-v4 group conversion, its federation route and startup sweeps. Migration 0003 keeps active groups, closure and restart evidence.
 
 - Use one push subscription per saved login on the home server. Removing the login clears all its room watches.

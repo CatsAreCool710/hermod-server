@@ -424,7 +424,7 @@ async fn unsigned_and_badly_signed_requests_are_refused() {
         .unwrap()
         .signer;
     let url = url::Url::parse(&format!("{}/s2s/1/ping", net.base)).unwrap();
-    let headers = sign::sign(&signer, ORG, &url, &ping_body(), &Signing::now())
+    let headers = sign::sign(&signer, ORG, NET, &url, &ping_body(), &Signing::now())
         .await
         .unwrap();
     let other: Bytes = serde_json::to_vec(&Ping { nonce: vec![9; 9] })
@@ -436,8 +436,18 @@ async fn unsigned_and_badly_signed_requests_are_refused() {
         (StatusCode::UNAUTHORIZED, refusal::BAD_DIGEST)
     );
 
+    // The transport host does not choose the receiving account domain.
+    let headers = sign::sign(&signer, ORG, ORG, &url, &ping_body(), &Signing::now())
+        .await
+        .unwrap();
+    let (status, reason) = send(&net.base, "/ping", headers, ping_body()).await;
+    assert_eq!(
+        (status, reason.as_str()),
+        (StatusCode::UNAUTHORIZED, refusal::BAD_SIGNATURE)
+    );
+
     // A request signed for another path.
-    let headers = sign::sign(&signer, ORG, &url, &Bytes::new(), &Signing::now())
+    let headers = sign::sign(&signer, ORG, NET, &url, &Bytes::new(), &Signing::now())
         .await
         .unwrap();
     let (status, reason) = send(&net.base, "/keys-changed", headers, Bytes::new()).await;
@@ -448,7 +458,7 @@ async fn unsigned_and_badly_signed_requests_are_refused() {
 
     // A request signed for another host, sent here.
     let elsewhere = url::Url::parse("http://hermod.example.com/s2s/1/ping").unwrap();
-    let mut headers = sign::sign(&signer, ORG, &elsewhere, &ping_body(), &Signing::now())
+    let mut headers = sign::sign(&signer, ORG, NET, &elsewhere, &ping_body(), &Signing::now())
         .await
         .unwrap();
     headers.insert(http::header::HOST, "hermod.example.com".parse().unwrap());
@@ -459,7 +469,7 @@ async fn unsigned_and_badly_signed_requests_are_refused() {
     );
 
     // A body larger than any message.
-    let headers = sign::sign(&signer, ORG, &url, &ping_body(), &Signing::now())
+    let headers = sign::sign(&signer, ORG, NET, &url, &ping_body(), &Signing::now())
         .await
         .unwrap();
     let huge = Bytes::from(vec![b' '; hermod_proto::MAX_FRAME + 1]);
@@ -508,7 +518,7 @@ async fn a_server_cannot_pass_for_another() {
     };
     assert_ne!(own.id, forged.id);
     let url = url::Url::parse(&format!("{}/s2s/1/ping", net.base)).unwrap();
-    let headers = sign::sign(&forged, ORG, &url, &ping_body(), &Signing::now())
+    let headers = sign::sign(&forged, ORG, NET, &url, &ping_body(), &Signing::now())
         .await
         .unwrap();
     let (status, reason) = send(&net.base, "/ping", headers, ping_body()).await;
@@ -632,6 +642,7 @@ async fn a_server_over_its_limit_is_told_when_to_come_back() {
             .unwrap()
             .signer,
         ORG,
+        NET,
         &url::Url::parse(&format!("{}/s2s/1/ping", net.base)).unwrap(),
         &ping_body(),
         &Signing::now(),
@@ -985,10 +996,11 @@ async fn hostile(
     answer: impl Fn(Vec<String>) -> serde_json::Value + Clone + Send + Sync + 'static,
 ) -> tokio::task::JoinHandle<()> {
     let db = Db::open_in_memory().await.unwrap();
-    let info = Federation::open(&db, &config(domain, &place.base, &[]))
+    let fed = Federation::open(&db, &config(domain, &place.base, &[]))
         .await
-        .unwrap()
-        .info();
+        .unwrap();
+    let signer = fed.keys.read().signer.clone();
+    let info = fed.info();
     let document = serde_json::json!({ "domain": domain, "federation": info });
     let app = axum::Router::new()
         .route(
@@ -1000,11 +1012,27 @@ async fn hostile(
         )
         .route(
             "/s2s/1/directory",
-            axum::routing::post(move |body: Bytes| {
+            axum::routing::post(move |headers: HeaderMap, body: Bytes| {
                 let answer = answer.clone();
+                let signer = signer.clone();
                 async move {
+                    let request = sign::Received {
+                        method: &http::Method::POST,
+                        target: "/s2s/1/directory",
+                        headers: &headers,
+                        body: &body,
+                    };
+                    let how = Signing {
+                        tag: hermod_proto::federation::LOOKUP_ANSWER_TAG,
+                        nonce: sign::claim(&request).unwrap().nonce,
+                        ..Signing::now()
+                    };
                     let query: DirectoryQuery = serde_json::from_slice(&body).unwrap();
-                    axum::Json(answer(query.names))
+                    let reply = Bytes::from(serde_json::to_vec(&answer(query.names)).unwrap());
+                    let signed = sign::sign_answer(&signer, StatusCode::OK, &reply, &how)
+                        .await
+                        .unwrap();
+                    (signed, reply)
                 }
             }),
         );
@@ -1152,9 +1180,16 @@ async fn signed_post(
         .unwrap()
         .signer;
     let url = url::Url::parse(&format!("{}/s2s/1{path}", to.base)).unwrap();
-    let headers = sign::sign(&signer, &from.config.domain, &url, &body, &Signing::now())
-        .await
-        .unwrap();
+    let headers = sign::sign(
+        &signer,
+        &from.config.domain,
+        &to.config.domain,
+        &url,
+        &body,
+        &Signing::now(),
+    )
+    .await
+    .unwrap();
     send(&to.base, path, headers, body).await
 }
 
@@ -1264,6 +1299,69 @@ async fn lookups_from_another_server_are_bounded() {
     assert_eq!(
         org.federation().await.lookup("Kim", NET, false).await,
         Err(LookupProblem::Unreachable)
+    );
+}
+
+#[tokio::test]
+async fn lookup_answers_require_a_signature_for_this_request_and_a_current_pin() {
+    use hermod_proto::federation::LOOKUP_ANSWER_TAG;
+    let (org, net) = two(|_, _| {}).await;
+    let ping = Ping { nonce: vec![1; 16] };
+    assert_eq!(
+        signed_post(&net, &org, "/ping", &ping).await.0,
+        StatusCode::OK
+    );
+    let fed = org.federation().await;
+    let how = Signing::now();
+    let mut answer = fed
+        .exchange(
+            NET,
+            "/channel",
+            Bytes::from_static(br#"{"name":"Book Club"}"#),
+            &how,
+        )
+        .await
+        .unwrap();
+    assert!(
+        fed.check_answer(NET, &answer, LOOKUP_ANSWER_TAG, Some(&how.nonce))
+            .await
+            .is_ok()
+    );
+    assert!(
+        fed.check_answer(NET, &answer, LOOKUP_ANSWER_TAG, Some(&Signing::now().nonce))
+            .await
+            .is_err()
+    );
+    let headers = std::mem::take(&mut answer.headers);
+    assert!(
+        fed.check_answer(NET, &answer, LOOKUP_ANSWER_TAG, Some(&how.nonce))
+            .await
+            .is_err()
+    );
+    answer.headers = headers;
+    let key = &answer.peer.info.keys[0];
+    let mut info = answer.peer.info.clone();
+    let mut shorter = info.clone();
+    shorter.keys[0].expires -= 1;
+    org.db.control_keys(NET, &shorter).await.unwrap();
+    assert!(org.db.pinned_key(NET, &shorter.keys[0]).await.unwrap());
+    assert!(org.db.control_keys(NET, &info).await.is_err());
+    assert!(!org.db.pinned_key(NET, key).await.unwrap());
+    info.keys.retain(|k| k.id != key.id);
+    info.revoked.push(hermod_proto::federation::RevokedKey {
+        id: key.id.clone(),
+        at: crate::history::now(),
+    });
+    org.db.control_keys(NET, &info).await.unwrap();
+    let (status, reason) = signed_post(&net, &org, "/ping", &ping).await;
+    assert_eq!(
+        (status, reason.as_str()),
+        (StatusCode::UNAUTHORIZED, refusal::UNKNOWN_KEY)
+    );
+    assert_eq!(
+        fed.check_answer(NET, &answer, LOOKUP_ANSWER_TAG, Some(&how.nonce))
+            .await,
+        Err(refusal::UNKNOWN_KEY)
     );
 }
 
@@ -4098,7 +4196,7 @@ async fn a_server_over_its_limit_leaves_no_nonces_behind() {
     let mut taken = 0;
     let mut refused = 0;
     for _ in 0..40 {
-        let mut headers = sign::sign(&signer, ORG, &url, &body, &Signing::now())
+        let mut headers = sign::sign(&signer, ORG, NET, &url, &body, &Signing::now())
             .await
             .unwrap();
         headers.insert(http::header::HOST, authority.parse().unwrap());
@@ -4952,9 +5050,16 @@ async fn signed_answer(
         .unwrap()
         .signer;
     let url = url::Url::parse(&format!("{}/s2s/1{path}", to.base)).unwrap();
-    let headers = sign::sign(&signer, &from.config.domain, &url, &body, &Signing::now())
-        .await
-        .unwrap();
+    let headers = sign::sign(
+        &signer,
+        &from.config.domain,
+        &to.config.domain,
+        &url,
+        &body,
+        &Signing::now(),
+    )
+    .await
+    .unwrap();
     let response = reqwest::Client::new()
         .post(format!("{}/s2s/1{path}", to.base))
         .headers(headers)
@@ -5318,7 +5423,7 @@ async fn a_pairing_ticket_pairs_only_the_server_that_made_it_and_the_one_that_si
         .unwrap()
         .signer;
     let url = url::Url::parse(&format!("{}/s2s/1/pair", org.base)).unwrap();
-    let headers = sign::sign(&signer, COM, &url, &body, &Signing::now())
+    let headers = sign::sign(&signer, COM, ORG, &url, &body, &Signing::now())
         .await
         .unwrap();
     assert_eq!(
@@ -5331,7 +5436,7 @@ async fn a_pairing_ticket_pairs_only_the_server_that_made_it_and_the_one_that_si
         (status, reason.as_str()),
         (StatusCode::UNAUTHORIZED, refusal::UNSIGNED)
     );
-    let headers = sign::sign(&signer, NET, &url, &body, &Signing::now())
+    let headers = sign::sign(&signer, NET, ORG, &url, &body, &Signing::now())
         .await
         .unwrap();
     let other: Bytes = serde_json::to_vec(&PairRequest {

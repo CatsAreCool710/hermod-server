@@ -6,8 +6,8 @@
 
 use bytes::Bytes;
 use hermod_proto::federation::{
-    MAX_SIGNATURE_AGE, MAX_SIGNATURE_AHEAD, ORIGIN_HEADER, SIGNATURE_TAG, federation_domain,
-    refusal,
+    DESTINATION_HEADER, MAX_SIGNATURE_AGE, MAX_SIGNATURE_AHEAD, ORIGIN_HEADER, SIGNATURE_TAG,
+    federation_domain, refusal,
 };
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::Full;
@@ -25,7 +25,14 @@ use super::keys::Signer;
 const SIGNATURE_NAME: &str = "hermod";
 
 /// What every signature covers.
-const COVERED: [&str; 5] = ["@method", "@authority", "@path", "@query", ORIGIN_HEADER];
+const COVERED: [&str; 6] = [
+    "@method",
+    "@authority",
+    "@path",
+    "@query",
+    ORIGIN_HEADER,
+    DESTINATION_HEADER,
+];
 
 /// What a signature of a request with a body covers too.
 const DIGEST: &str = "content-digest";
@@ -61,6 +68,7 @@ impl Signing {
 pub(crate) async fn sign(
     signer: &Signer,
     origin: &str,
+    destination: &str,
     url: &url::Url,
     body: &Bytes,
     how: &Signing,
@@ -68,6 +76,7 @@ pub(crate) async fn sign(
     let request = Request::builder()
         .method(Method::POST)
         .uri(url.as_str())
+        .header(DESTINATION_HEADER, destination)
         .header(ORIGIN_HEADER, origin)
         .header(http::header::CONTENT_TYPE, "application/json");
     sign_request(signer, request, body, how).await
@@ -78,12 +87,14 @@ pub(crate) async fn sign(
 pub(crate) async fn sign_get(
     signer: &Signer,
     origin: &str,
+    destination: &str,
     url: &url::Url,
     how: &Signing,
 ) -> anyhow::Result<HeaderMap> {
     let request = Request::builder()
         .method(Method::GET)
         .uri(url.as_str())
+        .header(DESTINATION_HEADER, destination)
         .header(ORIGIN_HEADER, origin);
     sign_request(signer, request, &Bytes::new(), how).await
 }
@@ -131,8 +142,7 @@ async fn sign_request(
 const ANSWER_COVERED: [&str; 2] = ["@status", DIGEST];
 
 /// The headers of a signed answer with `status` and `body`: the content
-/// type, the digest and the signature. Only the answer to a pairing
-/// request is signed.
+/// type, the digest and the signature. Lookup responses use the request nonce.
 pub(crate) async fn sign_answer(
     signer: &Signer,
     status: StatusCode,
@@ -177,6 +187,7 @@ pub(crate) async fn sign_answer(
 /// What a signed answer says of its signature, before it is checked.
 #[derive(Debug)]
 pub(crate) struct AnswerClaim {
+    pub(crate) nonce: String,
     name: String,
     pub(crate) key_id: String,
     pub(crate) created: i64,
@@ -220,6 +231,7 @@ pub(crate) fn answer_claim(
         return Err(refusal::BAD_SIGNATURE);
     }
     Ok(AnswerClaim {
+        nonce: params.nonce.ok_or(refusal::BAD_SIGNATURE)?,
         name,
         key_id: params.keyid.ok_or(refusal::BAD_SIGNATURE)?,
         created: params
@@ -271,6 +283,7 @@ pub(crate) struct Received<'a> {
 pub(crate) struct Claim {
     /// The domain it says it is from.
     pub(crate) origin: String,
+    pub(crate) destination: String,
     /// The name of its Hermod signature in `Signature-Input`.
     name: String,
     pub(crate) key_id: String,
@@ -331,7 +344,17 @@ pub(crate) fn claim(received: &Received) -> Result<Claim, &'static str> {
         .nonce
         .filter(|n| NONCE_CHARS.contains(&n.len()))
         .ok_or(refusal::BAD_SIGNATURE)?;
+    let mut destinations = received.headers.get_all(DESTINATION_HEADER).iter();
+    let destination = destinations
+        .next()
+        .and_then(|h| h.to_str().ok())
+        .and_then(|d| federation_domain(d).ok())
+        .ok_or(refusal::BAD_SIGNATURE)?;
+    if destinations.next().is_some() {
+        return Err(refusal::BAD_SIGNATURE);
+    }
     Ok(Claim {
+        destination,
         origin,
         name,
         key_id: params.keyid.ok_or(refusal::BAD_SIGNATURE)?,
@@ -430,7 +453,9 @@ mod tests {
     async fn signed(how: &Signing, host: &str, body: &Bytes) -> (HeaderMap, Vec<u8>) {
         let (signer, public) = signer(1);
         let url = url::Url::parse(&format!("https://{host}{TARGET}")).unwrap();
-        let mut headers = sign(&signer, ORIGIN, &url, body, how).await.unwrap();
+        let mut headers = sign(&signer, ORIGIN, "example.org", &url, body, how)
+            .await
+            .unwrap();
         headers.insert(http::header::HOST, host.parse().unwrap());
         (headers, public)
     }
@@ -466,6 +491,20 @@ mod tests {
         let claim = claim(&received).unwrap();
         assert_eq!(verify(&received, &claim, &public, &names()), Ok(()));
         assert_eq!(check_digest(&received).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn the_destination_is_required_once_and_covered() {
+        let body = Bytes::new();
+        let (mut headers, public) = signed(&Signing::now(), "example.org", &body).await;
+        headers.append(DESTINATION_HEADER, "example.org".parse().unwrap());
+        assert!(claim(&received(&headers, &body)).is_err());
+        headers.remove(DESTINATION_HEADER);
+        assert!(claim(&received(&headers, &body)).is_err());
+        headers.insert(DESTINATION_HEADER, "example.net".parse().unwrap());
+        let request = received(&headers, &body);
+        let parsed = claim(&request).unwrap();
+        assert!(verify(&request, &parsed, &public, &names()).is_err());
     }
 
     #[tokio::test]

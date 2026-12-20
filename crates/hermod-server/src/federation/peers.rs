@@ -339,6 +339,8 @@ impl Peers {
     async fn stored(&self, domain: &str) -> Option<Arc<Peer>> {
         let row = self.db.federation_peer(domain).await.ok()??;
         let info = serde_json::from_str(row.info.as_deref()?).ok()?;
+        check(domain, &info, self.is_test(domain)).ok()?;
+        self.db.control_keys(domain, &info).await.ok()?;
         Some(Arc::new(Peer {
             info,
             fetched_at: row.fetched_at,
@@ -376,6 +378,10 @@ impl Peers {
                 return Err(why);
             }
         };
+        self.db
+            .control_keys(domain, &info)
+            .await
+            .map_err(|_| "its signing key history does not match".to_string())?;
         if let Ok(text) = serde_json::to_string(&info)
             && let Err(e) = self.db.save_federation_peer(domain, &text, now).await
         {
@@ -440,7 +446,7 @@ impl Peers {
             Some(info) => serde_json::from_value::<FederationInfo>(info.clone())
                 .map_err(|_| "its discovery document's federation object is not valid")?,
         };
-        check(&info, test.is_some())?;
+        check(domain, &info, test.is_some())?;
         if info.keys.iter().any(|k| k.id.is_empty()) || domain == self.domain {
             return Err("its discovery document's federation object is not valid".into());
         }
@@ -492,12 +498,20 @@ fn max_age(headers: &http::HeaderMap) -> Option<u64> {
 
 /// Whether a federation object is one to go by. `test`: of a test peer,
 /// whose endpoint may be plain HTTP.
-fn check(info: &FederationInfo, test: bool) -> Result<(), String> {
+fn check(domain: &str, info: &FederationInfo, test: bool) -> Result<(), String> {
     let invalid = || "its discovery document's federation object is not valid".to_string();
     let endpoint = url::Url::parse(&info.endpoint).map_err(|_| invalid())?;
+    let hosted = |host: &str| {
+        hermod_proto::federation::hosted_by(domain, host)
+            || (test
+                && host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback()))
+    };
     let scheme_ok = endpoint.scheme() == "https" || (test && endpoint.scheme() == "http");
     if !scheme_ok
-        || endpoint.host_str().is_none()
+        || !endpoint.host_str().is_some_and(hosted)
         || endpoint.query().is_some()
         || endpoint.fragment().is_some()
         || !endpoint.username().is_empty()
@@ -536,7 +550,7 @@ fn check(info: &FederationInfo, test: bool) -> Result<(), String> {
         let host_ok = quic
             .host
             .as_ref()
-            .is_none_or(|host| host.len() <= 253 && url::Host::parse(host).is_ok());
+            .is_none_or(|host| host.len() <= 253 && hosted(host));
         let cert_ok = quic.cert_sha256.as_ref().is_none_or(|sha256| {
             sha256.len() == 64
                 && sha256
@@ -735,13 +749,16 @@ mod tests {
 
     #[test]
     fn only_sound_federation_objects_are_taken() {
-        assert!(check(&info(), false).is_ok());
+        assert!(check("example.net", &info(), false).is_ok());
         let with = |change: fn(&mut FederationInfo)| {
             let mut info = info();
             change(&mut info);
             info
         };
         for bad in [
+            with(|i| i.quic = Some(quic(Some("192.0.2.7"), None))),
+            with(|i| i.quic = Some(quic(Some("voice.example.org"), None))),
+            with(|i| i.endpoint = "https://otherexample.net/s2s/1".into()),
             with(|i| i.endpoint = "http://hermod.example.net/s2s/1".into()),
             with(|i| i.endpoint = "hermod.example.net".into()),
             with(|i| i.endpoint = "https://kim:pw@hermod.example.net/s2s/1".into()),
@@ -769,19 +786,18 @@ mod tests {
             with(|i| i.quic = Some(quic(None, Some("AB12")))),
             with(|i| i.quic = Some(quic(None, Some(&"G".repeat(64))))),
         ] {
-            assert!(check(&bad, false).is_err(), "{bad:?}");
+            assert!(check("example.net", &bad, false).is_err(), "{bad:?}");
         }
         for good in [
             with(|i| i.contact = Some("ops@example.net".into())),
             with(|i| i.quic = Some(quic(Some("voice.example.net"), Some(&"0a".repeat(32))))),
-            with(|i| i.quic = Some(quic(Some("192.0.2.7"), None))),
         ] {
-            assert!(check(&good, false).is_ok(), "{good:?}");
+            assert!(check("example.net", &good, false).is_ok(), "{good:?}");
         }
         // Plain HTTP is for test peers only.
         let plain = with(|i| i.endpoint = "http://127.0.0.1:7373/s2s/1".into());
-        assert!(check(&plain, true).is_ok());
-        assert!(check(&plain, false).is_err());
+        assert!(check("example.net", &plain, true).is_ok());
+        assert!(check("example.net", &plain, false).is_err());
     }
 
     #[test]

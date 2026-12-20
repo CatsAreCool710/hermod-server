@@ -62,6 +62,7 @@ impl IntoResponse for Refused {
 
 /// A request from another server whose signature checked out.
 pub(crate) struct Signed {
+    nonce: String,
     /// The domain it is from.
     pub(crate) origin: String,
     /// The id of the key it was signed with.
@@ -113,6 +114,7 @@ impl Signed {
         }
         .map_err(IntoResponse::into_response)?;
         Ok(Signed {
+            nonce: accepted.nonce,
             origin: accepted.origin,
             key: accepted.key,
             new: accepted.new,
@@ -122,6 +124,28 @@ impl Signed {
 }
 
 impl Signed {
+    /// Sign the exact serialized bytes and the verified request nonce.
+    async fn lookup(
+        &self,
+        federation: &super::Federation,
+        value: impl serde::Serialize,
+    ) -> Result<Response, Response> {
+        let body = Bytes::from(
+            serde_json::to_vec(&value)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?,
+        );
+        let how = sign::Signing {
+            nonce: self.nonce.clone(),
+            tag: hermod_proto::federation::LOOKUP_ANSWER_TAG,
+            ..sign::Signing::now()
+        };
+        let signer = federation.keys.read().signer.clone();
+        let headers = sign::sign_answer(&signer, StatusCode::OK, &body, &how)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        Ok((headers, body).into_response())
+    }
+
     /// The body as JSON, or a refusal to send back.
     pub(crate) fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, Response> {
         serde_json::from_slice(&self.body).map_err(|_| bad_request("the body could not be read"))
@@ -181,10 +205,7 @@ pub(crate) fn failed(what: &str, e: &anyhow::Error) -> Response {
 
 /// What this server publishes of the accounts asked about: for each
 /// name, what its own people get from the directory.
-async fn directory(
-    State(state): State<AppState>,
-    signed: Signed,
-) -> Result<axum::Json<DirectoryAnswer>, Response> {
+async fn directory(State(state): State<AppState>, signed: Signed) -> Result<Response, Response> {
     let query: DirectoryQuery = signed.json()?;
     if query.names.is_empty() || query.names.len() > MAX_DIRECTORY_BATCH {
         return Err(bad_request("ask about 1 to 32 names"));
@@ -247,16 +268,13 @@ async fn directory(
             }
         });
     }
-    Ok(axum::Json(DirectoryAnswer { entries }))
+    signed.lookup(federation, DirectoryAnswer { entries }).await
 }
 
 /// This server's key log's newest head and a consistency proof from each
 /// size asked to it: for another server's people, who were shown heads of
 /// this log and compare them.
-async fn key_log(
-    State(state): State<AppState>,
-    signed: Signed,
-) -> Result<axum::Json<KeyLogAnswer>, Response> {
+async fn key_log(State(state): State<AppState>, signed: Signed) -> Result<Response, Response> {
     let query: KeyLogQuery = signed.json()?;
     if query.sizes.is_empty() || query.sizes.len() > 2 {
         return Err(bad_request("ask about 1 or 2 sizes"));
@@ -272,14 +290,13 @@ async fn key_log(
         .consistency(&query.sizes)
         .await
         .map_err(|e| failed("a key log question from another server", &e))?;
-    Ok(axum::Json(KeyLogAnswer { head, proofs }))
+    signed
+        .lookup(federation, KeyLogAnswer { head, proofs })
+        .await
 }
 
 /// Whether this server has a public channel by the name asked.
-async fn channel(
-    State(state): State<AppState>,
-    signed: Signed,
-) -> Result<axum::Json<ChannelAnswer>, Response> {
+async fn channel(State(state): State<AppState>, signed: Signed) -> Result<Response, Response> {
     let query: ChannelQuery = signed.json()?;
     let Some(federation) = &state.federation else {
         return Err(StatusCode::NOT_FOUND.into_response());
@@ -344,17 +361,19 @@ async fn channel(
             name = None;
         }
     }
-    Ok(axum::Json(ChannelAnswer {
-        invite_only: invite_only && name.is_some(),
-        name,
-    }))
+    signed
+        .lookup(
+            federation,
+            ChannelAnswer {
+                invite_only: invite_only && name.is_some(),
+                name,
+            },
+        )
+        .await
 }
 
 /// This server's public list, as the asking server may see it.
-async fn channels(
-    State(state): State<AppState>,
-    signed: Signed,
-) -> Result<axum::Json<ChannelListAnswer>, Response> {
+async fn channels(State(state): State<AppState>, signed: Signed) -> Result<Response, Response> {
     let _: ChannelListQuery = signed.json()?;
     let Some(federation) = &state.federation else {
         return Err(StatusCode::NOT_FOUND.into_response());
@@ -365,7 +384,9 @@ async fn channels(
     let (channels, more) = crate::rooms::public_list_for(&state, Some(&signed.origin))
         .await
         .map_err(|e| failed("the public list for another server", &e))?;
-    Ok(axum::Json(ChannelListAnswer { channels, more }))
+    signed
+        .lookup(federation, ChannelListAnswer { channels, more })
+        .await
 }
 
 /// Takes a request from one of the sender's accounts to join a listed

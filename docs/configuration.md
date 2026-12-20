@@ -656,7 +656,13 @@ turn it on: it says what other servers learn, and what to add to nginx.
 - `endpoint` (not set to start with): the address other servers reach
   this one at. It must start with `https://` and end in `/s2s/1`. Not
   set, it is `/s2s/1` on the host of `[server] websocket_url`, or on the
-  domain when that is not set either.
+  domain when that is not set either. With federation enabled, the
+  endpoint and the QUIC host must use the account domain or one of its
+  subdomains. For `example.org`, `voice.example.org` qualifies.
+  Each request signs the receiving account domain as well as the host.
+  Directory, key log and channel answers must be signed for the request.
+  The same pinned signing key generations and revocations govern
+  requests, answers and channel control records.
 - `contact` (not set to start with): a `mailto:` or `https://` address
   where the operators of other servers can write to you, at most 256
   bytes long. It is published in the discovery document.

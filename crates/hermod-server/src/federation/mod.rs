@@ -172,6 +172,7 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 /// A request from another server that checked out.
 #[derive(Debug)]
 pub(crate) struct Accepted {
+    pub(crate) nonce: String,
     /// The domain it is from.
     pub(crate) origin: String,
     /// The id of the key it was signed with.
@@ -668,6 +669,9 @@ impl Federation {
         pairing: bool,
     ) -> Result<Accepted, Refused> {
         let claim = sign::claim(received).map_err(Refused::unsigned)?;
+        if claim.destination != self.domain {
+            return Err(Refused::unsigned(refusal::BAD_SIGNATURE));
+        }
         let origin = claim.origin.as_str();
         // Before anything is fetched: a blocked server costs nothing.
         if !self.allows(origin) && !(pairing && self.may_pair(origin, received.body).await) {
@@ -686,6 +690,7 @@ impl Federation {
         }
         self.count(origin, |t| t.requests_in += 1);
         Ok(Accepted {
+            nonce: claim.nonce,
             origin: claim.origin,
             key: claim.key_id,
             new,
@@ -781,6 +786,7 @@ impl Federation {
             .key(&claim.key_id, at)
             .ok_or(refusal::UNKNOWN_KEY)?;
         sign::verify(received, claim, &key.key, &self.names)?;
+        self.trusted_key(origin, key).await?;
         sign::check_age(claim.created, at)?;
         sign::check_digest(received).await?;
         Ok(peer)
@@ -847,7 +853,20 @@ impl Federation {
         if !self.allows(domain) {
             return Err(SendError::NotAllowed(domain.to_string()));
         }
-        Ok(self.exchange(domain, path, body, how).await?.body)
+        let answered = self.exchange(domain, path, body, how).await?;
+        if matches!(path, "/directory" | "/key-log" | "/channel" | "/channels") {
+            self.check_answer(
+                domain,
+                &answered,
+                hermod_proto::federation::LOOKUP_ANSWER_TAG,
+                Some(&how.nonce),
+            )
+            .await
+            .map_err(|_| SendError::BadAnswer {
+                domain: domain.to_string(),
+            })?;
+        }
+        Ok(answered.body)
     }
 
     /// Sends a signed request to `domain` and gives the answer of one
@@ -871,7 +890,7 @@ impl Federation {
         ))
         .map_err(|_| unreachable("its endpoint is not a URL".into()))?;
         let signer = self.keys.read().signer.clone();
-        let headers = sign::sign(&signer, &self.domain, &url, &body, how)
+        let headers = sign::sign(&signer, &self.domain, domain, &url, &body, how)
             .await
             .map_err(|e| unreachable(format!("{e:#}")))?;
         self.count(domain, |t| t.requests_out += 1);
@@ -940,22 +959,46 @@ impl Federation {
         let answered = self
             .exchange(domain, PAIR_PATH, body.into(), &sign::Signing::now())
             .await?;
-        let claim = sign::answer_claim(answered.status, &answered.headers, PAIR_ANSWER_TAG)
+        self.check_answer(domain, &answered, PAIR_ANSWER_TAG, None)
+            .await
             .map_err(unproven)?;
+        let answer: PairAnswer = serde_json::from_slice(&answered.body).map_err(|_| bad())?;
+        if answer.domain != domain || answer.peer != self.domain || answer.nonce != nonce {
+            return Err(bad());
+        }
+        Ok(answer)
+    }
+
+    /// A cached discovery key must still be the pinned, unrevoked generation.
+    async fn trusted_key(&self, domain: &str, key: &ServerKey) -> Result<(), &'static str> {
+        if self.db.pinned_key(domain, key).await.unwrap_or(false) {
+            Ok(())
+        } else {
+            Err(refusal::UNKNOWN_KEY)
+        }
+    }
+
+    async fn check_answer(
+        &self,
+        domain: &str,
+        answered: &Answered,
+        tag: &str,
+        nonce: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let claim = sign::answer_claim(answered.status, &answered.headers, tag)?;
+        if nonce.is_some_and(|n| claim.nonce != n) {
+            return Err(refusal::BAD_SIGNATURE);
+        }
         let at = now();
-        let mut peer = answered.peer;
+        sign::check_age(claim.created, at)?;
+        let mut peer = answered.peer.clone();
         if peer.info.key(&claim.key_id, at).is_none() {
-            // A key made since the document was fetched, perhaps.
-            peer = self
-                .peers
-                .again(domain)
-                .await
-                .ok_or_else(|| unproven(refusal::UNKNOWN_KEY))?;
+            peer = self.peers.again(domain).await.ok_or(refusal::UNKNOWN_KEY)?;
         }
         let key = peer
             .info
             .key(&claim.key_id, at)
-            .ok_or_else(|| unproven(refusal::UNKNOWN_KEY))?;
+            .ok_or(refusal::UNKNOWN_KEY)?;
         sign::verify_answer(
             answered.status,
             &answered.headers,
@@ -963,14 +1006,8 @@ impl Federation {
             &claim,
             &key.key,
         )
-        .await
-        .map_err(unproven)?;
-        sign::check_age(claim.created, at).map_err(unproven)?;
-        let answer: PairAnswer = serde_json::from_slice(&answered.body).map_err(|_| bad())?;
-        if answer.domain != domain || answer.peer != self.domain || answer.nonce != nonce {
-            return Err(bad());
-        }
-        Ok(answer)
+        .await?;
+        self.trusted_key(domain, key).await
     }
 
     /// The headers of the signed answer to a pairing request.
@@ -1002,9 +1039,10 @@ impl Federation {
         ))
         .map_err(|_| unreachable("its endpoint is not a URL".into()))?;
         let signer = self.keys.read().signer.clone();
-        let mut headers = sign::sign_get(&signer, &self.domain, &url, &sign::Signing::now())
-            .await
-            .map_err(|e| unreachable(format!("{e:#}")))?;
+        let mut headers =
+            sign::sign_get(&signer, &self.domain, domain, &url, &sign::Signing::now())
+                .await
+                .map_err(|e| unreachable(format!("{e:#}")))?;
         let key = generate_key();
         let value = |v: &str| http::HeaderValue::from_str(v).expect("a header value");
         headers.insert(http::header::CONNECTION, value("Upgrade"));

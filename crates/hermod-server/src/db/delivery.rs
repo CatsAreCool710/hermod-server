@@ -48,6 +48,15 @@ pub(super) async fn history(
 }
 
 impl Db {
+    /// Verify the complete pinned interval, including revocations learned
+    /// since this connection first read the discovery document.
+    pub(crate) async fn pinned_key(&self, peer: &str, key: &ServerKey) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM control_history h WHERE h.host=? AND h.generation=? AND h.key_id=? AND h.public_key=? AND h.valid_from=? AND h.valid_to=?
+            AND NOT EXISTS(SELECT 1 FROM control_revocations r WHERE r.host=h.host AND r.key_id=h.key_id))")
+            .bind(peer).bind(i64::try_from(key.generation)?).bind(&key.id).bind(&key.key)
+            .bind(key.since).bind(key.expires).fetch_one(&self.pool).await?)
+    }
+
     /// Discovery is authenticated independently of the supplied event.
     /// Never let a later document reassign a generation or undo revocation.
     pub(crate) async fn control_keys(
@@ -69,9 +78,13 @@ impl Db {
                 "Invalid signing key"
             );
             let generation = i64::try_from(key.generation)?;
+            // Rotation may shorten the old key's overlap. It can never
+            // lengthen it or change what this generation identifies.
             sqlx::query(
                 "INSERT INTO control_history(host,generation,key_id,public_key,valid_from,valid_to)
-                VALUES(?,?,?,?,?,?) ON CONFLICT(host,generation) DO NOTHING",
+                VALUES(?,?,?,?,?,?) ON CONFLICT(host,generation) DO UPDATE SET valid_to=excluded.valid_to
+                WHERE key_id=excluded.key_id AND public_key=excluded.public_key
+                AND valid_from=excluded.valid_from AND valid_to>excluded.valid_to",
             )
             .bind(peer)
             .bind(generation)
