@@ -2365,25 +2365,30 @@ async fn handle_inner(
         remote: who.remote,
     };
     let db = &state.db;
-    let floor = if let RoomRequest::TalkStart { room, press, .. } = &request {
-        Some((room.clone(), *press))
-    } else {
-        None
+    // Only a definite refusal answers a pending edit. A dispatch error
+    // can come after ChannelChanged and must not cancel the next edit.
+    let waiting = match &request {
+        RoomRequest::TalkStart { room, press, .. } => {
+            Some((room.clone(), "talk_start", Some(*press)))
+        }
+        RoomRequest::SetPolicy { room, .. } => Some((room.clone(), "set_policy", None)),
+        RoomRequest::SetAdmins { room, .. } => Some((room.clone(), "set_admins", None)),
+        _ => None,
     };
     let send = |mut event: RoomEvent| {
         if let (
-            Some((key, id)),
+            Some((key, action, id)),
             RoomEvent::Error {
                 room,
                 request,
                 press,
                 ..
             },
-        ) = (&floor, &mut event)
+        ) = (&waiting, &mut event)
         {
             *room = Some(key.clone());
-            *request = Some("talk_start".into());
-            *press = Some(*id);
+            *request = Some((*action).into());
+            *press = *id;
         }
         state.rooms.lock().send(conn, &event)
     };

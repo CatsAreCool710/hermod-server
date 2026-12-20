@@ -4203,7 +4203,8 @@ async fn only_the_channel_admins_moderate() {
     .await;
     assert!(matches!(
         recv_room(&mut sam.ws).await,
-        RoomEvent::Error { .. }
+        RoomEvent::Error { room: Some(id), request: Some(action), press: None, .. }
+            if id == room && action == "set_policy"
     ));
     // Signed an hour ago, it does not work: a kick is acted on as it
     // is signed.
@@ -4423,7 +4424,8 @@ async fn channels_keep_banned_accounts_out() {
     .await;
     assert!(matches!(
         recv_room(&mut kim.ws).await,
-        RoomEvent::Error { .. }
+        RoomEvent::Error { room: Some(id), request: Some(action), press: None, .. }
+            if id == room && action == "set_admins"
     ));
     let change = RoomRequest::SetAdmins {
         room: room.clone(),
