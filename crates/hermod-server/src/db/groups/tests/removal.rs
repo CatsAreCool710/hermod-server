@@ -405,6 +405,7 @@ async fn exercise(scenario: Scenario) -> anyhow::Result<Option<Departed>> {
             rooms
                 .talk_start(
                     conn,
+                    1,
                     &room.id(),
                     &send,
                     vec![],

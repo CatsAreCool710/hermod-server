@@ -2436,6 +2436,7 @@ async fn a_talk_request_refused_before_dispatch_identifies_the_room() {
         &LinkFrame::Request {
             conn: 5,
             request: RoomRequest::TalkStart {
+                press: 1,
                 room: room.clone(),
                 note: Vec::new(),
                 quality: hermod_proto::moderation::VoiceQuality::High,
@@ -2447,6 +2448,7 @@ async fn a_talk_request_refused_before_dispatch_identifies_the_room() {
     .await;
     let denial = event(&mut peer, 5).await;
     let RoomEvent::Error {
+        press: Some(1),
         room: Some(id),
         request: Some(request),
         message,
@@ -3573,8 +3575,9 @@ async fn voice_link(from: &Server, to: &str) -> super::voice::Dialed {
 }
 
 /// Sends an audio frame up the voice link as connection `conn`'s.
-fn say_audio(voice: &super::voice::Dialed, conn: u64, seq: u32, fill: u8) {
+fn say_audio(voice: &super::voice::Dialed, stream: u32, conn: u64, seq: u32, fill: u8) {
     let frame = hermod_proto::AudioUp {
+        stream,
         seq,
         payload: vec![fill; 20],
     }
@@ -3607,7 +3610,7 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
     } = speaking::connected().await.unwrap();
 
     // Audio before anyone has the floor goes nowhere.
-    say_audio(&voice, 2, 0, 9);
+    say_audio(&voice, 0, 2, 0, 9);
     // The first connection takes the floor. The other is told, on the
     // same link.
     say(
@@ -3615,6 +3618,7 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
         &LinkFrame::Request {
             conn: 1,
             request: RoomRequest::TalkStart {
+                press: 1,
                 room: room.clone(),
                 note: b"sam's note".to_vec(),
                 quality: hermod_proto::moderation::VoiceQuality::High,
@@ -3624,15 +3628,14 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
         },
     )
     .await;
-    hears(&mut hostile, |frame| {
-        matches!(
-            frame,
-            LinkFrame::Events {
-                event: RoomEvent::TalkGranted { .. },
-                ..
-            }
-        )
-        .then_some(())
+    let stream = hears(&mut hostile, |frame| match frame {
+        LinkFrame::Events {
+            event: RoomEvent::TalkGranted {
+                stream, press: 1, ..
+            },
+            ..
+        } => Some(stream),
+        _ => None,
     })
     .await;
 
@@ -3643,6 +3646,7 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
         &LinkFrame::Request {
             conn: 2,
             request: RoomRequest::TalkStart {
+                press: 1,
                 room: room.clone(),
                 note: b"note".to_vec(),
                 quality: hermod_proto::moderation::VoiceQuality::High,
@@ -3665,19 +3669,19 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
     // that does not hold the floor, as one it never named, or as no
     // frame at all, is dropped.
     for seq in 0..5 {
-        say_audio(&voice, 1, seq, 1);
+        say_audio(&voice, stream, 1, seq, 1);
         // One datagram to a packet, so they arrive in this order.
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    say_audio(&voice, 2, 5, 9);
-    say_audio(&voice, 77, 6, 9);
+    say_audio(&voice, stream, 2, 5, 9);
+    say_audio(&voice, stream, 77, 6, 9);
     voice
         .conn
         .send_datagram(Bytes::from_static(&[1, 2, 3]))
         .unwrap();
     // More than anyone talks is cut to what one device may send.
     for seq in 0..600 {
-        say_audio(&voice, 1, 100 + seq, 2);
+        say_audio(&voice, stream, 1, 100 + seq, 2);
         if seq % 50 == 49 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -3686,6 +3690,9 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
     say(
         &mut hostile,
         &LinkFrame::TalkEnd {
+            stream,
+            tail: hermod_proto::voice::TalkTail::FinalSeq(699),
+            recent: 255,
             conn: 1,
             frames: 605,
         },
@@ -3728,7 +3735,7 @@ async fn a_follower_is_held_to_the_floor_and_the_frame_rate() {
 /// Two devices of a follower's in a room at the hub, on a link and a
 /// voice link the test holds: the first has the floor, the second
 /// listens.
-async fn one_talking() -> speaking::Speaking {
+async fn one_talking() -> (speaking::Speaking, u32) {
     let mut peers = speaking::connected().await.unwrap();
     let room = peers.room.clone();
     let link = &mut peers.link;
@@ -3737,6 +3744,7 @@ async fn one_talking() -> speaking::Speaking {
         &LinkFrame::Request {
             conn: 1,
             request: RoomRequest::TalkStart {
+                press: 1,
                 room,
                 note: b"note".to_vec(),
                 quality: hermod_proto::moderation::VoiceQuality::High,
@@ -3746,18 +3754,17 @@ async fn one_talking() -> speaking::Speaking {
         },
     )
     .await;
-    hears(link, |frame| {
-        matches!(
-            frame,
-            LinkFrame::Events {
-                event: RoomEvent::TalkGranted { .. },
-                ..
-            }
-        )
-        .then_some(())
+    let stream = hears(link, |frame| match frame {
+        LinkFrame::Events {
+            event: RoomEvent::TalkGranted {
+                stream, press: 1, ..
+            },
+            ..
+        } => Some(stream),
+        _ => None,
     })
     .await;
-    peers
+    (peers, stream)
 }
 
 /// The frames of the next turn the hub keeps, as its delivery to the
@@ -3786,21 +3793,56 @@ async fn kept_frames(link: &mut Link) -> Vec<Vec<u8>> {
 /// frames as the follower says it sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hub_waits_for_the_frames_a_talk_end_says_were_sent() {
-    let speaking::Speaking {
-        mut link,
-        voice,
-        _org,
-        _net,
-        ..
-    } = one_talking().await;
-    say_audio(&voice, 1, 0, 1);
+    let (
+        speaking::Speaking {
+            mut link,
+            voice,
+            _org,
+            _net,
+            ..
+        },
+        stream,
+    ) = one_talking().await;
+    say_audio(&voice, stream, 1, 0, 1);
     // Long enough to be kept.
     tokio::time::sleep(Duration::from_millis(600)).await;
     // The end comes before the last three frames.
-    say(&mut link, &LinkFrame::TalkEnd { conn: 1, frames: 4 }).await;
+    say(
+        &mut link,
+        &LinkFrame::TalkEnd {
+            conn: 1,
+            stream,
+            frames: 4,
+            tail: hermod_proto::voice::TalkTail::FinalSeq(3),
+            recent: 15,
+        },
+    )
+    .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
+    // Neither an unrelated message nor a stale end completes the live wait.
+    say(
+        &mut link,
+        &LinkFrame::Request {
+            conn: 1,
+            request: RoomRequest::Visibility { hidden: false },
+        },
+    )
+    .await;
+    say(
+        &mut link,
+        &LinkFrame::TalkEnd {
+            conn: 1,
+            stream: stream + 1,
+            frames: 0,
+            tail: hermod_proto::voice::TalkTail::Cut,
+            recent: 0,
+        },
+    )
+    .await;
+    say_audio(&voice, stream + 1, 1, 2, 8);
+    say_audio(&voice, stream, 1, 0, 1);
     for seq in 1..4 {
-        say_audio(&voice, 1, seq, 1);
+        say_audio(&voice, stream, 1, seq, 1);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(kept_frames(&mut link).await, vec![vec![1u8; 20]; 4]);
@@ -3810,17 +3852,30 @@ async fn a_hub_waits_for_the_frames_a_talk_end_says_were_sent() {
 /// [`TALK_END_WAIT_MS`] after the follower let go.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_talk_end_whose_frames_never_come_ends_the_turn_soon() {
-    let speaking::Speaking {
-        mut link,
-        voice,
-        _org,
-        _net,
-        ..
-    } = one_talking().await;
-    say_audio(&voice, 1, 0, 1);
+    let (
+        speaking::Speaking {
+            mut link,
+            voice,
+            _org,
+            _net,
+            ..
+        },
+        stream,
+    ) = one_talking().await;
+    say_audio(&voice, stream, 1, 0, 1);
     tokio::time::sleep(Duration::from_millis(100)).await;
     let let_go = std::time::Instant::now();
-    say(&mut link, &LinkFrame::TalkEnd { conn: 1, frames: 4 }).await;
+    say(
+        &mut link,
+        &LinkFrame::TalkEnd {
+            conn: 1,
+            stream,
+            frames: 4,
+            tail: hermod_proto::voice::TalkTail::FinalSeq(3),
+            recent: 15,
+        },
+    )
+    .await;
     hears(&mut link, |frame| {
         matches!(frame, LinkFrame::Events { to, event: RoomEvent::TalkEnded { .. } } if to.contains(&2))
             .then_some(())
@@ -3838,18 +3893,24 @@ async fn a_talk_end_whose_frames_never_come_ends_the_turn_soon() {
 /// `talk_end`, passed on as a request, closes the link.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_talk_end_request_on_the_link_closes_it() {
-    let speaking::Speaking {
-        mut link,
-        voice: _voice,
-        _org,
-        _net,
-        ..
-    } = one_talking().await;
+    let (
+        speaking::Speaking {
+            mut link,
+            voice: _voice,
+            _org,
+            _net,
+            ..
+        },
+        stream,
+    ) = one_talking().await;
     say(
         &mut link,
         &LinkFrame::Request {
             conn: 1,
-            request: RoomRequest::TalkEnd,
+            request: RoomRequest::TalkEnd {
+                stream,
+                tail: hermod_proto::voice::TalkTail::Empty,
+            },
         },
     )
     .await;
@@ -3962,6 +4023,7 @@ async fn audio_is_not_taken_on_the_live_link() {
     )
     .await;
     let frame = hermod_proto::AudioUp {
+        stream: 1,
         seq: 0,
         payload: vec![1; 20],
     }

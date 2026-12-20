@@ -147,6 +147,7 @@ pub(super) async fn renewal(server: &AppState, room: &RoomKey, kim: &Member) -> 
             .lock()
             .talk_start(
                 conn,
+                1,
                 &name,
                 &permit,
                 vec![],

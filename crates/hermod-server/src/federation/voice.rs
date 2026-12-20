@@ -119,8 +119,17 @@ impl Voice {
         }
     }
 
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+    pub(super) fn current(&self, conn: &quinn::Connection) -> bool {
+        self.0
+            .up
+            .read()
+            .as_ref()
+            .is_some_and(|up| up.conn.stable_id() == conn.stable_id())
+    }
     /// Whether the link is up.
-    #[cfg(test)]
     pub(crate) fn is_up(&self) -> bool {
         *self.0.state.borrow() == VoiceState::Up
     }
@@ -311,7 +320,11 @@ pub(crate) async fn accept(
     drop(slot);
     let (big_tx, mut big_rx) = mpsc::channel::<Bytes>(BIG_QUEUE);
     let voice = federation.host.voice(&origin);
-    voice.set(conn.clone(), big_tx);
+    {
+        let mut rooms = state.rooms.lock();
+        rooms.voice_changed(&voice);
+        voice.set(conn.clone(), big_tx);
+    }
     tracing::info!(peer = %origin, "another server opened its voice link");
     let stopping = state.stop.stopping.clone();
     // Whether the link's byte limit let the audio through.
@@ -329,15 +342,16 @@ pub(crate) async fn accept(
         // A talking device's audio: dropped unless its connection holds
         // the floor, and held to the frame rate a device of this
         // server's own has. Finish handling it before counting it.
-        if let Some((conn, frame)) = split_link_audio_up(audio) {
+        if let Some((device, frame)) = split_link_audio_up(audio) {
             federation
                 .host
-                .hear_frame(&origin, conn, |room_conn, user_id| {
-                    if state.throttle.frame(user_id) {
-                        state
-                            .rooms
-                            .lock()
-                            .audio(room_conn, frame, std::time::Instant::now());
+                .hear_frame(&origin, device, |room_conn, user_id| {
+                    let allowed = state.throttle.frame(user_id);
+                    if let Ok(up) = hermod_proto::AudioUp::decode(frame) {
+                        let mut rooms = state.rooms.lock();
+                        if voice.current(&conn) {
+                            rooms.audio(room_conn, up, std::time::Instant::now(), allowed);
+                        }
                     }
                 });
         }
@@ -380,7 +394,13 @@ pub(crate) async fn accept(
         }
     };
     tracing::info!(peer = %origin, why, "another server's voice link closed");
-    voice.clear(&conn);
+    {
+        let mut rooms = state.rooms.lock();
+        if voice.current(&conn) {
+            voice.clear(&conn);
+            rooms.voice_changed(&voice);
+        }
+    }
     conn.close(CLOSE_BYE.into(), why.as_bytes());
 }
 
@@ -435,10 +455,15 @@ async fn serve(
         mut frames,
     } = dialed;
     let (big_tx, mut big_rx) = mpsc::channel::<Bytes>(BIG_QUEUE);
-    federation.reset_voice(hub);
-    voice.set(conn.clone(), big_tx);
+    federation.change_voice(state, hub, voice, || {
+        voice.set(conn.clone(), big_tx);
+        true
+    });
     // Closed however this ends, also when the task is stopped.
     let _closing = Closing {
+        federation,
+        hub,
+        state,
         voice: voice.clone(),
         conn: conn.clone(),
         endpoint,
@@ -446,11 +471,11 @@ async fn serve(
     loop {
         tokio::select! {
             datagram = conn.read_datagram() => match datagram {
-                Ok(audio) => federation.heard(state, hub, &audio),
+                Ok(audio) => federation.heard(state, hub, &conn,&audio),
                 Err(_) => break "it closed",
             },
             frame = frames.next() => match frame {
-                Some(Ok(audio)) => federation.heard(state, hub, &audio),
+                Some(Ok(audio)) => federation.heard(state, hub, &conn,&audio),
                 _ => break "it closed",
             },
             Some(big) = big_rx.recv() => {
@@ -464,15 +489,25 @@ async fn serve(
 }
 
 /// Closes a follower's voice link when its task ends.
-struct Closing {
+struct Closing<'a> {
+    state: &'a AppState,
+    hub: &'a str,
+    federation: &'a Federation,
     voice: Voice,
     conn: quinn::Connection,
     endpoint: quinn::Endpoint,
 }
 
-impl Drop for Closing {
+impl Drop for Closing<'_> {
     fn drop(&mut self) {
-        self.voice.clear(&self.conn);
+        self.federation
+            .change_voice(self.state, self.hub, &self.voice, || {
+                if !self.voice.current(&self.conn) {
+                    return false;
+                }
+                self.voice.clear(&self.conn);
+                true
+            });
         self.conn.close(CLOSE_BYE.into(), b"bye");
         // The endpoint sends the close before it goes.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {

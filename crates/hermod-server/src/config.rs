@@ -1210,7 +1210,7 @@ max_seconds = {max}
 # takes more than standard in 40 ms packets.
 quality = "high"
 # The shortest packets of voice, in ms: 10, 20 or 40.
-# With 10, voice is heard 10 ms sooner and takes about 43 kbit/s more for
+# With 10, voice is heard 10 ms sooner and takes about 44 kbit/s more for
 # the talker and for each person listening.
 packet_ms = 10
 

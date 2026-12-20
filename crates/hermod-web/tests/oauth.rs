@@ -494,7 +494,7 @@ async fn apps_may_talk_but_not_change_the_account() {
     assert_eq!(site.db.identity(1).await.unwrap(), None);
 
     // Talking is what it is for.
-    ws_send(&mut ws, ClientMessage::EchoStart).await;
+    ws_send(&mut ws, ClientMessage::EchoStart { press: 1 }).await;
     assert!(matches!(
         ws_recv(&mut ws).await,
         ServerMessage::EchoGranted { .. }

@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Match voice packets, cancellations and ends to their exact turn. Release complete turns immediately and wait up to 30 ms for missing device datagrams. Upgrade servers and apps together between turns. The upstream audio header and floor messages changed.
+
 - Add optional voice timing measurements for floor checks, database waits and frame delivery, including a history transfer and a held writer.
 
 - Tell each app the server's talk time limit at login (`talk_seconds` in `welcome`), so it offers no longer limit for a new channel.

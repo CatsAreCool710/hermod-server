@@ -1493,8 +1493,11 @@ conversations your server hosts.
   66 kbit/s. No server keeps frames back: each is passed on as it arrives.
   The audio stays end-to-end encrypted, and no server can hear it.
   A release can arrive on the WebSocket ahead of the last audio.
-  The host waits for the reported frames to finish processing,
-  up to 250 ms. Missing packets cannot hold the floor indefinitely.
+  Each stream is bound to its grant. The first server releases a
+  complete turn immediately. It waits at most 30 ms for missing
+  device datagrams, with no wait on an ordered device connection.
+  A follower identifies the packets it handed on to the host.
+  The host waits up to 250 ms for those packets to finish processing. Missing packets cannot hold the floor indefinitely.
   The host then sends the final packet number immediately. Followers
   and listeners still missing packets can finish the turn for up to
   60 ms after release. This never holds the floor. A forced stop cuts

@@ -25,6 +25,9 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 /// A connection, keeping what arrived while the test waited for something
 /// else: account messages, room events and audio come on the one socket.
 struct Ws {
+    press: u32,
+    stream: u32,
+    packets: hermod_proto::voice::PacketWindow,
     inner: WebSocketStream<MaybeTlsStream<TcpStream>>,
     account: VecDeque<ServerMessage>,
     room: VecDeque<RoomEvent>,
@@ -46,6 +49,9 @@ impl Ws {
     async fn connect(url: &str) -> Ws {
         let (inner, _) = connect_async(url).await.unwrap();
         Ws {
+            press: 0,
+            stream: 0,
+            packets: Default::default(),
             inner,
             account: VecDeque::new(),
             room: VecDeque::new(),
@@ -71,7 +77,20 @@ impl Ws {
                     ServerMessage::Room {
                         event: event @ RoomEvent::Due { .. },
                     } => self.dues.push_back(event),
-                    ServerMessage::Room { event } => self.room.push_back(event),
+                    ServerMessage::Room { event } => {
+                        if let RoomEvent::TalkGranted { stream, press, .. } = &event {
+                            assert_eq!(*press, self.press);
+                            self.stream = *stream;
+                            self.packets = Default::default();
+                        }
+                        self.room.push_back(event)
+                    }
+                    msg @ ServerMessage::EchoGranted { stream, press } => {
+                        assert_eq!(press, self.press);
+                        self.stream = stream;
+                        self.packets = Default::default();
+                        self.account.push_back(msg);
+                    }
                     ServerMessage::AccountConnections { others } => self.others = Some(others),
                     other => self.account.push_back(other),
                 },
@@ -255,7 +274,35 @@ async fn start() -> Server {
     .await
 }
 
-async fn send(ws: &mut Ws, msg: ClientMessage) {
+async fn release(ws: &mut Ws) {
+    send_room(
+        ws,
+        RoomRequest::TalkEnd {
+            stream: ws.stream,
+            tail: ws.packets.release(),
+        },
+    )
+    .await;
+}
+async fn end_echo(ws: &mut Ws) {
+    send(
+        ws,
+        ClientMessage::EchoEnd {
+            stream: ws.stream,
+            tail: ws.packets.release(),
+        },
+    )
+    .await;
+}
+async fn send(ws: &mut Ws, mut msg: ClientMessage) {
+    if let ClientMessage::Room {
+        request: RoomRequest::TalkStart { press, .. },
+    }
+    | ClientMessage::EchoStart { press } = &mut msg
+    {
+        ws.press += 1;
+        *press = ws.press;
+    }
     ws.inner
         .send(Message::Text(msg.to_json().into()))
         .await
@@ -630,6 +677,7 @@ impl Person {
         send_room(
             &mut self.ws,
             RoomRequest::TalkStart {
+                press: 0,
                 room: key.id(),
                 note: note.to_vec(),
                 quality,
@@ -642,10 +690,16 @@ impl Person {
 }
 
 async fn send_frames(ws: &mut Ws, frames: u32, fill: u8) {
-    for seq in 0..frames {
+    let start = match ws.packets.release() {
+        hermod_proto::voice::TalkTail::FinalSeq(last) => last + 1,
+        _ => 0,
+    };
+    for seq in start..start + frames {
+        ws.packets.record(seq);
         ws.inner
             .send(Message::Binary(
                 AudioUp {
+                    stream: ws.stream,
                     seq,
                     payload: vec![fill; 20],
                 }
@@ -660,7 +714,9 @@ async fn send_frames(ws: &mut Ws, frames: u32, fill: u8) {
 /// Sends `packets` packets of sealed sound, each of `bytes` bytes.
 async fn send_sound(ws: &mut Ws, packets: u32, bytes: usize) {
     for seq in 0..packets {
+        ws.packets.record(seq);
         let frame = AudioUp {
+            stream: ws.stream,
             seq,
             payload: vec![7; bytes],
         };
@@ -805,6 +861,9 @@ async fn login_from(server: &Server, addr: &str, name: &str, password: &str) -> 
         .insert("x-real-ip", addr.parse().unwrap());
     let (inner, _) = connect_async(request).await.unwrap();
     let mut ws = Ws {
+        press: 0,
+        stream: 0,
+        packets: Default::default(),
         inner,
         account: VecDeque::new(),
         room: VecDeque::new(),
@@ -2613,6 +2672,7 @@ async fn notes_for_one_account_are_rate_limited() {
         match recv_room(&mut sam.ws).await {
             RoomEvent::Delivered { .. } => delivered += 1,
             RoomEvent::Error {
+                press: None,
                 room: None,
                 request: None,
                 message,
@@ -2723,7 +2783,7 @@ async fn notes_wait_in_the_inbox_and_reach_every_device() {
         )
         .await;
         assert!(
-            matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("not the size every note is")),
+            matches!(recv_room(&mut sam.ws).await, RoomEvent::Error {press:None, room: None, request: None, message } if message.contains("not the size every note is")),
             "{size}"
         );
     }
@@ -2746,7 +2806,7 @@ async fn rooms_open_only_with_their_key() {
     }
     send_room(&mut kim.ws, stolen).await;
     assert!(
-        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("do not have access"))
+        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error {press:None, room: None, request: None, message } if message.contains("do not have access"))
     );
     let other = RoomKey::random();
     let squat = RoomRequest::Open {
@@ -3131,6 +3191,7 @@ async fn a_release_names_the_highest_relayed_packet_and_resets_on_every_grant() 
                 .inner
                 .send(Message::Binary(
                     AudioUp {
+                        stream,
                         seq,
                         payload: payload.clone(),
                     }
@@ -3152,6 +3213,7 @@ async fn a_release_names_the_highest_relayed_packet_and_resets_on_every_grant() 
             .inner
             .send(Message::Binary(
                 AudioUp {
+                    stream,
                     seq: 99,
                     payload: vec![5; hermod_proto::MAX_AUDIO_PAYLOAD + 1],
                 }
@@ -3160,7 +3222,7 @@ async fn a_release_names_the_highest_relayed_packet_and_resets_on_every_grant() 
             ))
             .await
             .unwrap();
-        send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
+        send_room(&mut kim.ws, RoomRequest::TalkEnd { stream, tail }).await;
         assert_eq!(
             recv_room(&mut sam.ws).await,
             RoomEvent::TalkEnded {
@@ -3211,6 +3273,7 @@ async fn talk_reaches_the_room_one_at_a_time() {
     send_room(
         &mut sam.ws,
         RoomRequest::TalkStart {
+            press: 0,
             room: key.id(),
             note: b"sealed: sam".to_vec(),
             quality: hermod_proto::moderation::VoiceQuality::High,
@@ -3222,12 +3285,13 @@ async fn talk_reaches_the_room_one_at_a_time() {
     assert_eq!(
         recv_room(&mut sam.ws).await,
         RoomEvent::Busy {
+            press: sam.ws.press,
             room: key.id(),
             note: b"sealed: kim".to_vec()
         }
     );
 
-    send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
+    release(&mut kim.ws).await;
     assert_eq!(
         recv_room(&mut sam.ws).await,
         RoomEvent::TalkEnded {
@@ -3244,6 +3308,7 @@ async fn talk_reaches_the_room_one_at_a_time() {
     send_room(
         &mut ana.ws,
         RoomRequest::TalkStart {
+            press: 0,
             room: elsewhere.id(),
             note: vec![],
             quality: hermod_proto::moderation::VoiceQuality::High,
@@ -3297,7 +3362,7 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
     for seq in 0..100 {
         assert_eq!(recv_audio(&mut sam.ws).await.seq, seq);
     }
-    send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
+    release(&mut kim.ws).await;
     recv_room(&mut sam.ws).await;
     recv_room(&mut ana.ws).await;
     recv_room(&mut ana.ws).await;
@@ -3364,7 +3429,7 @@ async fn a_talk_is_held_to_the_servers_highest_voice_quality() {
     // than an instant. The end of the talk reaches Kim after them all.
     let sending = std::time::Instant::now();
     send_sound(&mut sam.ws, 100, 165).await;
-    send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
+    release(&mut sam.ws).await;
     recv_room(&mut kim.ws).await;
     let took = sending.elapsed();
     recv_room(&mut ana.ws).await;
@@ -3439,7 +3504,7 @@ async fn a_quality_cap_refuses_a_higher_quality_at_any_packet_length() {
         );
     }
     kim.talk_at(&key, b"", VoiceQuality::Medium).await;
-    send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
+    release(&mut kim.ws).await;
 
     // A channel whose rules allow Low at most.
     send_room(
@@ -3524,7 +3589,7 @@ async fn a_talk_that_starts_again_does_not_start_its_limit_again() {
     }
     sam.talk_at(&key, b"", VoiceQuality::VeryLow).await;
     send_sound(&mut sam.ws, 100, 165).await;
-    send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
+    release(&mut sam.ws).await;
     let first = heard(&mut kim).await;
     assert!((most..=most + 3).contains(&first), "{first}");
     // Again at once, five times over: next to nothing more.
@@ -3532,7 +3597,7 @@ async fn a_talk_that_starts_again_does_not_start_its_limit_again() {
     for _ in 0..5 {
         sam.talk_at(&key, b"", VoiceQuality::VeryLow).await;
         send_sound(&mut sam.ws, 100, 165).await;
-        send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
+        release(&mut sam.ws).await;
         more += heard(&mut kim).await;
     }
     assert!(more <= 80, "{more}");
@@ -3578,7 +3643,7 @@ async fn a_talk_is_held_to_the_servers_shortest_voice_packets() {
     for seq in 0..200 {
         assert_eq!(recv_audio(&mut sam.ws).await.seq, seq);
     }
-    send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
+    release(&mut kim.ws).await;
     recv_room(&mut sam.ws).await;
     recv_room(&mut ana.ws).await;
     recv_room(&mut ana.ws).await;
@@ -3630,7 +3695,7 @@ async fn a_talk_is_held_to_the_servers_shortest_voice_packets() {
     recv_room(&mut kim.ws).await;
     recv_room(&mut ana.ws).await;
     send_sound(&mut sam.ws, 200, 75).await;
-    send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
+    release(&mut sam.ws).await;
     recv_room(&mut kim.ws).await;
     recv_room(&mut ana.ws).await;
     ana.ws.audio.clear();
@@ -4026,7 +4091,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     let kim = &mut founder.person;
     send_room(&mut kim.ws, RoomRequest::Close { room: channel.id() }).await;
     assert!(
-        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("cannot be closed"))
+        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error {press:None, room: None, request: None, message } if message.contains("cannot be closed"))
     );
     assert!(server.db.room_epoch(&channel.id()).await.unwrap().is_some());
 
@@ -4074,6 +4139,7 @@ async fn a_reserved_channel_name_is_refused_with_a_clear_message() {
         assert_eq!(
             recv_room(&mut kim.ws).await,
             RoomEvent::Error {
+                press: None,
                 room: None,
                 request: None,
                 message: told.into(),
@@ -4119,7 +4185,7 @@ async fn only_the_channel_admins_moderate() {
     )
     .await;
     assert!(
-        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("Only channel staff"))
+        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error {press:None, room: None, request: None, message } if message.contains("Only channel staff"))
     );
     let rules = |version| Policy {
         room: room.clone(),
@@ -4302,6 +4368,7 @@ async fn channels_keep_banned_accounts_out() {
     send_room(
         &mut ana.ws,
         RoomRequest::TalkStart {
+            press: 0,
             room: room.clone(),
             note: vec![1],
             quality: hermod_proto::moderation::VoiceQuality::High,
@@ -4546,7 +4613,7 @@ async fn sleeping_devices_get_encrypted_push() {
     .await;
     assert!(matches!(recv_room(&mut phone).await,RoomEvent::Missed{turns,..} if turns.is_empty()));
     sam.talk_start(&room, b"").await;
-    send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
+    release(&mut sam.ws).await;
     assert!(
         tokio::time::timeout(Duration::from_millis(500), pushed.recv())
             .await
@@ -4582,7 +4649,7 @@ async fn sleeping_devices_get_encrypted_push() {
     );
 
     // Again right away: not pushed twice.
-    send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
+    release(&mut sam.ws).await;
     sam.talk_start(&room, b"").await;
     assert!(
         tokio::time::timeout(Duration::from_millis(500), pushed.recv())
@@ -4610,9 +4677,9 @@ async fn sleeping_devices_get_encrypted_push() {
 // --- echo -----------------------------------------------------------------
 
 async fn echo_start(ws: &mut Ws) -> u32 {
-    send(ws, ClientMessage::EchoStart).await;
+    send(ws, ClientMessage::EchoStart { press: 0 }).await;
     match recv_event(ws).await {
-        ServerMessage::EchoGranted { stream } => stream,
+        ServerMessage::EchoGranted { stream, .. } => stream,
         other => panic!("expected a grant, got {other:?}"),
     }
 }
@@ -4628,19 +4695,19 @@ async fn echo_plays_your_turn_back() {
         send_frames(&mut kim, 1, 7).await;
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
-    send(&mut kim, ClientMessage::EchoEnd).await;
+    end_echo(&mut kim).await;
     let started = std::time::Instant::now();
 
     let ServerMessage::EchoStarted { stream } = recv_event(&mut kim).await else {
         panic!("no playback")
     };
     assert_ne!(stream, talked, "playback gets its own stream id");
-    for _ in 0..5 {
+    for seq in 0..5 {
         assert_eq!(
             recv_audio(&mut kim).await,
             AudioDown {
                 stream,
-                seq: 0,
+                seq,
                 payload: vec![7; 20]
             }
         );
@@ -4668,8 +4735,8 @@ async fn echo_is_private() {
     echo_start(&mut sam).await;
     send_frames(&mut kim, 2, 1).await;
     send_frames(&mut sam, 2, 2).await;
-    send(&mut kim, ClientMessage::EchoEnd).await;
-    send(&mut sam, ClientMessage::EchoEnd).await;
+    end_echo(&mut kim).await;
+    end_echo(&mut sam).await;
 
     for (ws, fill) in [(&mut kim, 1u8), (&mut sam, 2u8)] {
         assert!(matches!(
@@ -4692,13 +4759,13 @@ async fn talking_again_cuts_off_the_echo() {
 
     echo_start(&mut kim).await;
     send_frames(&mut kim, 200, 1).await; // four seconds of playback
-    send(&mut kim, ClientMessage::EchoEnd).await;
+    end_echo(&mut kim).await;
     let ServerMessage::EchoStarted { stream } = recv_event(&mut kim).await else {
         panic!("no playback")
     };
     recv_audio(&mut kim).await;
 
-    send(&mut kim, ClientMessage::EchoStart).await;
+    send(&mut kim, ClientMessage::EchoStart { press: 0 }).await;
     // Skip the few frames already on their way; the playback then ends.
     loop {
         match recv(&mut kim).await {
@@ -4885,7 +4952,7 @@ async fn nudges_reach_contacts_and_channels_only_from_admins() {
     )
     .await;
     assert!(
-        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("Wait"))
+        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error {press:None, room: None, request: None, message } if message.contains("Wait"))
     );
     quiet(&mut sam.ws).await;
 
@@ -4926,7 +4993,7 @@ async fn nudges_reach_contacts_and_channels_only_from_admins() {
     )
     .await;
     assert!(
-        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { room: None, request: None, message } if message.contains("Admins"))
+        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error {press:None, room: None, request: None, message } if message.contains("Admins"))
     );
     send_room(
         &mut sam.ws,
@@ -5190,7 +5257,7 @@ async fn turns_are_recorded_for_those_who_miss_them() {
         recv_audio(&mut sam.ws).await;
     }
     tokio::time::sleep(Duration::from_millis(600)).await;
-    send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
+    release(&mut kim.ws).await;
     let turn = match wait_room(&mut sam.ws, |e| matches!(e, RoomEvent::TurnStored { .. })).await {
         RoomEvent::TurnStored { turn, .. } => turn,
         _ => unreachable!(),
@@ -5201,7 +5268,7 @@ async fn turns_are_recorded_for_those_who_miss_them() {
     // A stray key press is not kept.
     kim.talk_start(key, b"oops").await;
     send_frames(&mut kim.ws, 1, 1).await;
-    send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
+    release(&mut kim.ws).await;
 
     let mut later = pair.later(&server).await.unwrap();
     send_room(
@@ -5417,6 +5484,7 @@ async fn error_saying(ws: &mut Ws, says: &str) {
 async fn refused(ws: &mut Ws, room: &str, request: &str, says: &str) {
     match recv_room(ws).await {
         RoomEvent::Error {
+            press: None,
             room: Some(r),
             request: Some(q),
             message,
@@ -6144,6 +6212,7 @@ async fn channels_move_to_a_new_key() {
 
     for request in [
         RoomRequest::TalkStart {
+            press: 0,
             room: room.clone(),
             note: vec![1],
             quality: hermod_proto::moderation::VoiceQuality::High,
@@ -7298,6 +7367,7 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
     drain(&mut kim.ws).await;
     kim.talk_start(&channel, b"kim").await;
     let take_over = |by: &ChannelAdmin, challenge: &[u8]| RoomRequest::TalkStart {
+        press: 0,
         room: room.clone(),
         note: b"over".to_vec(),
         quality: hermod_proto::moderation::VoiceQuality::High,
@@ -7306,7 +7376,7 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
     };
     send_room(&mut sam.ws, take_over(&sam_key, &sam.challenge)).await;
     room_error(&mut sam.ws, "higher role").await;
-    send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
+    release(&mut kim.ws).await;
     wait_room(&mut sam.ws, |e| matches!(e, RoomEvent::TalkEnded { .. })).await;
     drain(&mut sam.ws).await;
     sam.talk_start(&channel, b"sam").await;
@@ -7322,7 +7392,7 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
         )
     })
     .await;
-    send_room(&mut ana.ws, RoomRequest::TalkEnd).await;
+    release(&mut ana.ws).await;
 
     // An admin changes only moderators on the roster.
     let (_, stored) = server.db.channel_by_room(&room).await.unwrap().unwrap();
@@ -10619,6 +10689,7 @@ async fn a_kick_from_an_invite_only_channel_ends_the_membership() {
 async fn turned_down(person: &mut Person, room: &str, request: &str, says: &str) {
     match answer(person).await {
         RoomEvent::Error {
+            press: None,
             room: Some(r),
             request: Some(q),
             message,
@@ -12648,10 +12719,12 @@ async fn a_listener_is_refused_the_floor_and_messages() {
         signature: Vec::new(),
     };
     let created = |e: &RoomEvent| matches!(e, RoomEvent::TicketCreated { .. });
-    let listen_only = |room: &str| RoomEvent::ListenOnly {
+    let listen_only = |room: &str, press| RoomEvent::ListenOnly {
+        press,
         room: room.to_string(),
     };
     let talk = || RoomRequest::TalkStart {
+        press: 0,
         room: room.clone(),
         note: b"note".to_vec(),
         quality: hermod_proto::moderation::VoiceQuality::High,
@@ -12721,8 +12794,12 @@ async fn a_listener_is_refused_the_floor_and_messages() {
 
     // Sam gets no floor, and posts no message and no nudge.
     for request in [talk(), write(), nudge()] {
+        let floor = matches!(request, RoomRequest::TalkStart { .. });
         send_room(&mut sam.ws, request).await;
-        assert_eq!(answer(&mut sam).await, listen_only(&room));
+        assert_eq!(
+            answer(&mut sam).await,
+            listen_only(&room, floor.then_some(sam.ws.press))
+        );
     }
     // A link Sam makes is listen-only too: one that lets its holder
     // talk is refused.
@@ -12745,7 +12822,7 @@ async fn a_listener_is_refused_the_floor_and_messages() {
     send_room(&mut ana.ws, talk()).await;
     wait_room(&mut ana.ws, granted).await;
     wait_room(&mut sam.ws, |e| matches!(e, RoomEvent::TalkStarted { .. })).await;
-    send_room(&mut ana.ws, RoomRequest::TalkEnd).await;
+    release(&mut ana.ws).await;
     send_room(&mut ana.ws, write()).await;
     wait_room(&mut sam.ws, |e| matches!(e, RoomEvent::Message { .. })).await;
 
@@ -12868,13 +12945,17 @@ async fn a_listener_is_refused_the_floor_and_messages() {
     assert_eq!(stored(&server).await.len(), 3);
     for person in [&mut ana, &mut sam] {
         for request in [talk(), write(), nudge()] {
+            let floor = matches!(request, RoomRequest::TalkStart { .. });
             send_room(&mut person.ws, request).await;
-            assert_eq!(answer(person).await, listen_only(&room));
+            assert_eq!(
+                answer(person).await,
+                listen_only(&room, floor.then_some(person.ws.press))
+            );
         }
     }
     send_room(&mut kim.ws, talk()).await;
     wait_room(&mut kim.ws, granted).await;
-    send_room(&mut kim.ws, RoomRequest::TalkEnd).await;
+    release(&mut kim.ws).await;
 
     // Kim makes Sam a member again: he talks and writes. Ana stays a
     // Listener.
@@ -12892,13 +12973,13 @@ async fn a_listener_is_refused_the_floor_and_messages() {
     .await;
     send_room(&mut sam.ws, talk()).await;
     wait_room(&mut sam.ws, granted).await;
-    send_room(&mut sam.ws, RoomRequest::TalkEnd).await;
+    release(&mut sam.ws).await;
     send_room(&mut sam.ws, write()).await;
     wait_room(&mut sam.ws, |e| matches!(e, RoomEvent::Message { .. })).await;
     send_room(&mut ana.ws, talk()).await;
     assert_eq!(
         wait_room(&mut ana.ws, |e| matches!(e, RoomEvent::ListenOnly { .. })).await,
-        listen_only(&room)
+        listen_only(&room, Some(ana.ws.press))
     );
 
     // Bo joins with a listen-only ticket. Only an admin or owner makes
@@ -12916,7 +12997,7 @@ async fn a_listener_is_refused_the_floor_and_messages() {
         .await
         .unwrap();
     send_room(&mut bo.ws, talk()).await;
-    assert_eq!(answer(&mut bo).await, listen_only(&room));
+    assert_eq!(answer(&mut bo).await, listen_only(&room, Some(bo.ws.press)));
     let clear = |by: &ChannelAdmin, who: &str| RoomRequest::ClearListener {
         room: room.clone(),
         action: members.action(by, who, ActionKind::ClearListener),
@@ -12936,7 +13017,7 @@ async fn a_listener_is_refused_the_floor_and_messages() {
         ["bo@example.org"]
     );
     send_room(&mut bo.ws, talk()).await;
-    assert_eq!(answer(&mut bo).await, listen_only(&room));
+    assert_eq!(answer(&mut bo).await, listen_only(&room, Some(bo.ws.press)));
     send_room(&mut kim.ws, clear(&admin, "Bo@example.org")).await;
     wait_room(
         &mut bo.ws,

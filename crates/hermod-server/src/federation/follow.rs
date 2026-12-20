@@ -122,7 +122,7 @@ struct Following {
     /// has no answer about yet: the hub, and the room by the name it
     /// is filed under here. A hub's grant counts only for a connection
     /// that asked it, once.
-    asked: HashMap<RoomConnId, (Arc<str>, String)>,
+    asked: HashMap<RoomConnId, Asked>,
     /// What each open room's hub allows a talk there: the highest
     /// voice quality and the shortest voice packets, as its `opened`
     /// and `limits` said. By the name the room is filed under here.
@@ -137,8 +137,19 @@ struct Following {
     public: HashSet<String>,
 }
 
+struct Asked {
+    hub: Arc<str>,
+    room: String,
+    key: String,
+    local: u32,
+    remote: u32,
+}
 /// A device's talk turn in a room another server hosts.
 struct Talking {
+    input: crate::uplink::Input,
+    handoffs: PacketWindow,
+    audience: BTreeSet<RoomConnId>,
+    room: String,
     hub: Arc<str>,
     /// The room, by the name it is filed under here.
     key: String,
@@ -217,6 +228,7 @@ struct Uplink {
     control: Option<i64>,
     state: LinkState,
     /// The connections the hub has been told of.
+    presses: HashMap<RoomConnId, u32>,
     told: HashSet<RoomConnId>,
     /// Rooms asked for and not yet answered, as (connection, room).
     opening: HashMap<(RoomConnId, String), RoomKind>,
@@ -322,6 +334,157 @@ impl Following {
         }
     }
 
+    fn finish(&mut self, conn: RoomConnId, cut: bool) {
+        let Some(talk) = self.talking.remove(&conn) else {
+            return;
+        };
+        let Some(link) = self.links.get_mut(&talk.hub) else {
+            return;
+        };
+        if let Some(stream) = link.streams.get_mut(&talk.theirs) {
+            stream.receipt.local = Some(if cut {
+                TalkTail::Cut
+            } else {
+                talk.local_packets.release()
+            });
+        }
+        let (frames, tail, recent) = if cut {
+            (0, TalkTail::Cut, 0)
+        } else {
+            (talk.sent, talk.handoffs.release(), talk.handoffs.recent())
+        };
+        link.send(&LinkFrame::TalkEnd {
+            conn,
+            stream: talk.theirs,
+            frames,
+            tail,
+            recent,
+        });
+    }
+
+    fn expire(&mut self, conn: RoomConnId, stream: u32) {
+        if self
+            .talking
+            .get(&conn)
+            .is_some_and(|t| t.stream == stream && t.input.expired())
+        {
+            self.finish(conn, false);
+        }
+    }
+
+    fn cancel(&mut self, conn: RoomConnId, press: u32) -> bool {
+        if let Some(ask) = self.asked.get(&conn)
+            && ask.local == press
+        {
+            if let Some(link) = self.links.get(&ask.hub) {
+                link.send(&LinkFrame::TalkCancel {
+                    conn,
+                    press: ask.remote,
+                });
+            }
+            self.asked.remove(&conn);
+        } else if self
+            .talking
+            .get(&conn)
+            .is_some_and(|t| t.input.press == press)
+        {
+            self.finish(conn, true);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Allocate a private press number in this virtual connection's
+    /// namespace. A gap on the device may refer to an unrelated hub.
+    fn ask(
+        &mut self,
+        conn: RoomConnId,
+        hub: &Arc<str>,
+        key: String,
+        mut request: RoomRequest,
+    ) -> bool {
+        let RoomRequest::TalkStart { press, room, .. } = &mut request else {
+            return false;
+        };
+        let Some(link) = self.links.get_mut(hub) else {
+            return false;
+        };
+        if !link.voice.is_up() || !link.open.contains(&(conn, room.clone())) {
+            return false;
+        }
+        let last = link.presses.entry(conn).or_default();
+        let Some(remote) = last.checked_add(1) else {
+            return false;
+        };
+        *last = remote;
+        let local = std::mem::replace(press, remote);
+        let ask = Asked {
+            hub: hub.clone(),
+            key,
+            local,
+            remote,
+            room: room.clone(),
+        };
+        if !link.send(&LinkFrame::Request { conn, request }) {
+            return false;
+        }
+        // The answer takes the same lock.
+        self.asked.insert(conn, ask);
+        true
+    }
+
+    /// A floor answer is private. Match it before allocating a stream
+    /// or allowing it to settle a different request.
+    fn answer_floor(&mut self, hub: &str, to: &[u64], event: &mut RoomEvent) -> bool {
+        let (room, press, grant) = match event {
+            RoomEvent::TalkGranted {
+                room,
+                press,
+                stream,
+            } => (room, press, Some(*stream)),
+            RoomEvent::Busy { room, press, .. }
+            | RoomEvent::ListenOnly {
+                room,
+                press: Some(press),
+            }
+            | RoomEvent::Error {
+                room: Some(room),
+                press: Some(press),
+                ..
+            } => (room, press, None),
+            RoomEvent::Error { press: Some(_), .. } => return false,
+            _ => return true,
+        };
+        let &[conn] = to else { return false };
+        if !self
+            .asked
+            .get(&conn)
+            .is_some_and(|q| &*q.hub == hub && q.room == *room && q.remote == *press)
+        {
+            if let Some(stream) = grant
+                && let Some(link) = self.links.get(hub)
+                && !self
+                    .talking
+                    .get(&conn)
+                    .is_some_and(|t| &*t.hub == hub && t.theirs == stream)
+            {
+                link.send(&LinkFrame::TalkEnd {
+                    conn,
+                    stream,
+                    frames: 0,
+                    tail: TalkTail::Empty,
+                    recent: 0,
+                });
+            }
+            return false;
+        }
+        let Some(asked) = self.asked.remove(&conn) else {
+            return false;
+        };
+        *press = asked.local;
+        true
+    }
     /// The hub `conn` has `room` open at, if it is another server.
     fn hub_of(&self, conn: RoomConnId, room: &str) -> Option<Arc<str>> {
         self.opens.get(&conn)?.get(room).cloned()
@@ -344,14 +507,13 @@ impl Following {
                 self.limits.remove(&key);
             }
         }
+        for t in self.talking.values_mut().filter(|t| t.key == key) {
+            t.audience.remove(&conn);
+        }
         if self.talking.get(&conn).is_some_and(|t| t.key == key) {
             self.talking.remove(&conn);
         }
-        if self
-            .asked
-            .get(&conn)
-            .is_some_and(|(_, asked)| *asked == key)
-        {
+        if self.asked.get(&conn).is_some_and(|asked| asked.key == key) {
             self.asked.remove(&conn);
         }
         if let Some(watching) = self.watching.get_mut(&conn) {
@@ -399,7 +561,7 @@ impl Following {
         if going >= most || link.streams.len() >= most * 4 {
             return None;
         }
-        let own = state.rooms.lock().new_stream();
+        let own = state.rooms.lock().new_stream()?;
         let (highest, shortest) = self.limits.get(&key).copied().unwrap_or(ANY_VOICE);
         link.streams.insert(
             theirs,
@@ -503,7 +665,8 @@ fn room_of(request: &RoomRequest) -> Option<&str> {
         | R::PrivateChannelCreate { .. }
         | R::Deliver { .. }
         | R::Visibility { .. }
-        | R::TalkEnd => return None,
+        | R::TalkEnd { .. }
+        | R::TalkCancel { .. } => return None,
     })
 }
 
@@ -535,7 +698,7 @@ fn event_room(event: &RoomEvent) -> Result<Option<&str>, ()> {
         | E::Due { room, .. }
         | E::HistoryBundle { room, .. }
         | E::GuestEnded { room }
-        | E::ListenOnly { room }
+        | E::ListenOnly { room, .. }
         | E::ChannelListed { room, .. }
         | E::JoinRequests { room, .. }
         | E::Kicked { room }
@@ -801,6 +964,7 @@ pub(crate) async fn route(
                 open(state, &federation, conn, user_id, challenge, wanted, intro).await;
             } else {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Check this device and sign in again.".into(),
@@ -821,34 +985,34 @@ pub(crate) async fn route(
             }
             Some(RoomRequest::Visibility { hidden })
         }
-        RoomRequest::TalkEnd => {
-            // It names no room: it is for the hub this connection holds
-            // the floor at, if it holds one there.
-            if let Some(federation) = &federation {
-                let mut following = federation.follow.state.lock();
-                // A floor it asked a hub for and gave up on before the
-                // answer came: the hub hears that too, and a grant that
-                // comes later is not taken.
-                let asked = following.asked.remove(&conn);
-                if let Some(talk) = following.talking.remove(&conn) {
-                    if let Some(link) = following.links.get_mut(&talk.hub) {
-                        if let Some(stream) = link.streams.get_mut(&talk.theirs) {
-                            stream.receipt.local = Some(talk.local_packets.release());
-                        }
-                        link.send(&LinkFrame::TalkEnd {
-                            conn,
-                            frames: talk.sent,
-                        });
+        RoomRequest::TalkEnd { stream, tail } => {
+            if let Some(f) = &federation {
+                let mut following = f.follow.state.lock();
+                if let Some(t) = following.talking.get_mut(&conn)
+                    && t.stream == stream
+                {
+                    let weak = Arc::downgrade(f);
+                    let quic = state.rooms.lock().datagrams(conn);
+                    if t.input
+                        .release(tail, crate::uplink::Route::Device { quic }, move || {
+                            if let Some(f) = weak.upgrade() {
+                                f.follow.state.lock().expire(conn, stream);
+                            }
+                        })
+                    {
+                        following.finish(conn, tail == TalkTail::Cut);
                     }
                     return None;
                 }
-                if let Some((hub, _)) = asked
-                    && let Some(link) = following.links.get(&hub)
-                {
-                    link.send(&LinkFrame::TalkEnd { conn, frames: 0 });
-                }
             }
-            Some(RoomRequest::TalkEnd)
+            Some(request)
+        }
+        RoomRequest::TalkCancel { press } => {
+            if federation.is_some_and(|f| f.follow.state.lock().cancel(conn, press)) {
+                None
+            } else {
+                Some(request)
+            }
         }
         request => {
             let Some(federation) = federation else {
@@ -857,11 +1021,6 @@ pub(crate) async fn route(
             let hub = room_of(&request)
                 .and_then(|room| federation.follow.state.lock().hub_of(conn, room));
             let Some(hub) = hub else {
-                // It asks for the floor in a room on this server: it
-                // waits for no hub's floor any more.
-                if matches!(request, RoomRequest::TalkStart { .. }) {
-                    federation.follow.state.lock().asked.remove(&conn);
-                }
                 return Some(request);
             };
             if let RoomRequest::Open { room, .. } = &request {
@@ -974,6 +1133,7 @@ fn uplink<'a>(
             reviews: HashMap::new(),
             control: None,
             state: LinkState::Dialing(Vec::new()),
+            presses: HashMap::new(),
             told: HashSet::new(),
             opening: HashMap::new(),
             open: HashSet::new(),
@@ -1027,6 +1187,7 @@ async fn open(
     let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
     let refuse = |message: &str| {
         send(RoomEvent::Error {
+            press: None,
             room: None,
             request: None,
             message: message.into(),
@@ -1163,14 +1324,11 @@ async fn for_hub(
     let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
     let pass = |request: RoomRequest| {
         let reply = rooms::reply_to(&request);
-        let mut following = federation.follow.state.lock();
+        let following = federation.follow.state.lock();
         let sent = following
             .links
             .get(hub)
             .is_some_and(|link| link.send(&LinkFrame::Request { conn, request }));
-        if !sent && matches!(&reply, rooms::ReplyTo::Talk(_)) {
-            following.asked.remove(&conn);
-        }
         drop(following);
         if !sent {
             send(rooms::turned_away(
@@ -1185,6 +1343,7 @@ async fn for_hub(
             state.rooms.lock().send(
                 conn,
                 &RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Too many history requests. Wait a minute.".into(),
@@ -1267,6 +1426,7 @@ async fn for_hub(
                     }
                 } else {
                     send(RoomEvent::Error {
+                        press: None,
                         room: None,
                         request: None,
                         message: rooms::NO_MORE_WATCHES.into(),
@@ -1274,6 +1434,7 @@ async fn for_hub(
                 }
             }
             Err(message) => send(RoomEvent::Error {
+                press: None,
                 room: None,
                 request: None,
                 message,
@@ -1315,7 +1476,10 @@ async fn for_hub(
             federation.follow.state.lock().drop_open(conn, &room, hub);
         }
         RoomRequest::TalkStart {
-            ref room, quality, ..
+            ref room,
+            quality,
+            press,
+            ..
         } => {
             let key = hub_key(room, hub);
             // Above what the hub allows: refused here as there, and
@@ -1331,6 +1495,7 @@ async fn for_hub(
                 && quality > highest
             {
                 send(RoomEvent::Error {
+                    press: Some(press),
                     room: Some(room.clone()),
                     request: Some("talk_start".into()),
                     message: format!(
@@ -1353,19 +1518,22 @@ async fn for_hub(
                 Some(voice) => voice.wait_up(VOICE_WAIT).await,
                 None => false,
             };
-            if up {
-                // Noted before it is sent: the hub's grant counts only
-                // for a connection that asked.
-                federation
-                    .follow
-                    .state
-                    .lock()
-                    .asked
-                    .insert(conn, (hub.clone(), key));
-                pass(request);
-            } else {
+            let name = room.clone();
+            let mut following = federation.follow.state.lock();
+            if let Some(t) = following.talking.get(&conn) {
+                let id = t.stream;
+                following.expire(conn, id);
+            }
+            if following.talking.contains_key(&conn) || following.asked.contains_key(&conn) {
+                send(RoomEvent::Busy {
+                    room: name,
+                    press,
+                    note: Vec::new(),
+                });
+            } else if !up || !following.ask(conn, hub, key, request) {
                 send(RoomEvent::Error {
-                    room: Some(room.clone()),
+                    press: Some(press),
+                    room: Some(name),
                     request: Some("talk_start".into()),
                     message: format!("Cannot talk: the voice link to {hub} is not open."),
                 });
@@ -1378,14 +1546,56 @@ async fn for_hub(
 
 impl Federation {
     /// A replacement voice link cannot deliver the previous link's tail.
-    pub(super) fn reset_voice(&self, hub: &str) {
-        if let Some(link) = self.follow.state.lock().links.get_mut(hub) {
+    pub(super) fn change_voice(
+        &self,
+        state: &AppState,
+        hub: &str,
+        voice: &Voice,
+        change: impl FnOnce() -> bool,
+    ) {
+        let mut f = self.follow.state.lock();
+        if f.links.get(hub).is_none_or(|link| !link.voice.same(voice)) || !change() {
+            return;
+        }
+        if let Some(link) = f.links.get_mut(hub) {
             link.early.clear();
             for stream in link.streams.values_mut() {
-                if stream.receipt.ended.is_some() {
-                    stream.receipt.listeners.clear();
-                }
+                stream.receipt.listeners.clear();
             }
+        }
+        let pending: Vec<_> = f
+            .asked
+            .iter()
+            .filter(|(_, q)| &*q.hub == hub)
+            .map(|(&id, q)| (id, q.local, q.room.clone()))
+            .collect();
+        for (conn, press, room) in pending {
+            f.cancel(conn, press);
+            state.rooms.lock().send(
+                conn,
+                &rooms::turned_away(
+                    rooms::ReplyTo::Talk(room, press),
+                    "Voice link closed.".into(),
+                ),
+            );
+        }
+        let active: Vec<_> = f
+            .talking
+            .iter()
+            .filter(|(_, t)| &*t.hub == hub)
+            .map(|(&id, t)| (id, t.stream, t.room.clone()))
+            .collect();
+        for (conn, stream, room) in active {
+            f.finish(conn, true);
+            state.rooms.lock().send(
+                conn,
+                &RoomEvent::TalkEnded {
+                    room,
+                    stream,
+                    tail: TalkTail::Cut,
+                    reason: Some("voice link closed".into()),
+                },
+            );
         }
     }
 
@@ -1420,6 +1630,7 @@ impl Federation {
             }
             link.reviews.remove(&conn);
             if link.told.remove(&conn) {
+                link.presses.remove(&conn);
                 link.send(&LinkFrame::Gone { conn });
             }
             link.went_idle();
@@ -1489,52 +1700,74 @@ impl Federation {
     ///
     /// Audio goes on the hub's voice link and nowhere else: with none,
     /// the hub hears nothing, and the device was refused the floor.
-    pub(crate) fn audio(&self, state: &AppState, conn: RoomConnId, bytes: &[u8]) -> bool {
+    pub(crate) fn audio(
+        &self,
+        state: &AppState,
+        conn: RoomConnId,
+        up: &AudioUp,
+        allowed: bool,
+    ) -> bool {
         let mut following = self.follow.state.lock();
-        let Some(talk) = following.talking.get(&conn) else {
+        following.expire(conn, up.stream);
+        let Following { talking, links, .. } = &mut *following;
+        let Some(talk) = talking.get_mut(&conn) else {
             return false;
         };
-        let Ok(up) = AudioUp::decode(bytes) else {
+        if talk.stream != up.stream {
+            return false;
+        }
+        if !talk.input.accepts(up.seq) {
             return true;
-        };
-        // More than the hub allows in the room: dropped here, before
-        // this server's own devices get it. The hub drops it too.
-        if talk
-            .limit
-            .as_ref()
-            .is_some_and(|limit| !limit.fits(up.payload.len()))
+        }
+        if allowed
+            && talk
+                .limit
+                .as_ref()
+                .is_none_or(|limit| limit.fits(up.payload.len()))
+            && let Some(link) = links.get(&talk.hub)
+            && let Some(mapping) = link.streams.get(&talk.theirs)
+            && mapping.own == up.stream
+            && mapping.receipt.ended.is_none()
         {
-            return true;
-        }
-        let sent = following
-            .links
-            .get(&talk.hub)
-            .is_some_and(|link| link.voice.send(link_audio_up(conn, bytes).into()));
-        let frame = AudioDown {
-            stream: talk.stream,
-            seq: up.seq,
-            payload: up.payload,
-        }
-        .encode();
-        let frame = bytes::Bytes::from(frame);
-        if let Some(conns) = following.rooms.get(&talk.key) {
+            let forwarded = AudioUp {
+                stream: talk.theirs,
+                seq: up.seq,
+                payload: up.payload.clone(),
+            }
+            .encode();
+            if link.voice.send(link_audio_up(conn, &forwarded).into()) {
+                talk.sent = talk.sent.saturating_add(1);
+                talk.handoffs.record(up.seq);
+            }
+            let frame = bytes::Bytes::from(
+                AudioDown {
+                    stream: up.stream,
+                    seq: up.seq,
+                    payload: up.payload.clone(),
+                }
+                .encode(),
+            );
             let rooms = state.rooms.lock();
-            for other in conns.iter().filter(|c| **c != conn) {
+            for other in talk.audience.iter().filter(|c| **c != conn) {
                 rooms.send_audio(*other, &frame);
             }
-        }
-        if let Some(talk) = following.talking.get_mut(&conn) {
             talk.local_packets.record(up.seq);
-            if sent {
-                talk.sent = talk.sent.saturating_add(1);
-            }
+        }
+        if talk.input.processed(up.seq) {
+            following.finish(conn, false);
         }
         true
     }
 
     /// Passes an audio frame from `hub` to this server's devices in the
     /// room its turn is in, under this server's number for the stream.
-    pub(super) fn heard(&self, state: &AppState, hub: &str, bytes: &[u8]) {
+    pub(super) fn heard(
+        &self,
+        state: &AppState,
+        hub: &str,
+        conn: &quinn::Connection,
+        bytes: &[u8],
+    ) {
         let Ok(down) = AudioDown::decode(bytes) else {
             return;
         };
@@ -1542,6 +1775,9 @@ impl Federation {
         let Some(link) = following.links.get_mut(hub) else {
             return;
         };
+        if !link.voice.current(conn) {
+            return;
+        }
         if !link.streams.contains_key(&down.stream) {
             // Its turn's start is still on its way: it waits a moment.
             link.early.retain(|(at, _)| at.elapsed() < EARLY_KEPT);
@@ -1662,6 +1898,8 @@ async fn run_uplink(state: AppState, federation: Arc<Federation>, hub: Arc<str>)
             let open: Vec<(RoomConnId, String)> = link.open.drain().collect();
             link.reviews.clear();
             link.told.clear();
+            link.presses.clear();
+            link.early.clear();
             link.streams.clear();
             link.state = LinkState::Down(problem);
             link.waiting.extend(told.iter().cloned());
@@ -1670,7 +1908,7 @@ async fn run_uplink(state: AppState, federation: Arc<Federation>, hub: Arc<str>)
                 following.drop_open(*conn, room, &hub);
             }
             following.talking.retain(|_, talk| talk.hub != hub);
-            following.asked.retain(|_, (asked, _)| *asked != hub);
+            following.asked.retain(|_, q| q.hub != hub);
             told.extend(open);
         }
         {
@@ -2274,12 +2512,15 @@ async fn pass_event(
             {
                 let mut following = follow.state.lock();
                 // A turn's stream has a number of this server's own.
+                if !following.answer_floor(hub, &to, &mut event) {
+                    return Ok(());
+                }
                 let mut granted = None;
                 // The hub's number for a turn that starts, whose early
                 // audio goes once the devices are told.
                 let mut started = None;
                 match &mut event {
-                    RoomEvent::TalkGranted { room, stream } => {
+                    RoomEvent::TalkGranted { room, stream, .. } => {
                         let key = hub_key(room, hub);
                         let Some(own) = following.own_stream(state, hub, *stream, key.clone())
                         else {
@@ -2342,26 +2583,6 @@ async fn pass_event(
                     if !known {
                         continue;
                     }
-                    // Only a refusal for the requested floor settles it.
-                    let refused = match &event {
-                        RoomEvent::Busy { room, .. } | RoomEvent::ListenOnly { room } => Some(room),
-                        RoomEvent::Error {
-                            room: Some(room),
-                            request: Some(action),
-                            ..
-                        } if action == "talk_start" => Some(room),
-                        _ => None,
-                    };
-                    if let Some(room) = refused {
-                        let key = hub_key(room, hub);
-                        if following
-                            .asked
-                            .get(&conn)
-                            .is_some_and(|(asked, room)| asked == hub && *room == key)
-                        {
-                            following.asked.remove(&conn);
-                        }
-                    }
                     if let Some(theirs) = started
                         && let Some(mapping) = following
                             .links
@@ -2370,33 +2591,26 @@ async fn pass_event(
                     {
                         mapping.receipt.listeners.insert(conn);
                     }
-                    if let (Some((key, theirs)), RoomEvent::TalkGranted { stream, .. }) =
-                        (&granted, &event)
+                    if let (
+                        Some((key, theirs)),
+                        RoomEvent::TalkGranted {
+                            stream,
+                            press,
+                            room,
+                        },
+                    ) = (&granted, &event)
                     {
-                        // The floor is this connection's only if it
-                        // asked this hub for it, in this room, and has
-                        // no answer yet. A grant nobody asked for would
-                        // take the audio of a device that talks in
-                        // another conversation, and the end of its
-                        // talking with it.
-                        let asked = following
-                            .asked
-                            .get(&conn)
-                            .is_some_and(|(asked, room)| asked == hub && room == key);
-                        if !asked {
-                            tracing::warn!(
-                                peer = %hub,
-                                "a hub gave the floor to a device that did not ask for it"
-                            );
-                            continue;
-                        }
-                        following.asked.remove(&conn);
+                        let audience = following.rooms.get(key).cloned().unwrap_or_default();
                         let (highest, shortest) =
                             following.limits.get(key).copied().unwrap_or(ANY_VOICE);
                         let limit = state.rooms.lock().talk_limit(conn, highest, shortest);
                         following.talking.insert(
                             conn,
                             Talking {
+                                room: room.clone(),
+                                input: crate::uplink::Input::new(*press),
+                                handoffs: PacketWindow::default(),
+                                audience,
                                 hub: hub.clone(),
                                 key: key.clone(),
                                 stream: *stream,
@@ -2564,6 +2778,7 @@ async fn put_out(
                 }
                 link.reviews.remove(&conn);
                 if link.told.remove(&conn) {
+                    link.presses.remove(&conn);
                     link.send(&LinkFrame::Gone { conn });
                 }
                 link.went_idle();
@@ -2820,6 +3035,50 @@ async fn take(
 #[cfg(test)]
 mod tail_tests {
     use super::*;
+
+    #[test]
+    fn only_the_requested_hub_room_connection_and_press_settle_an_answer() {
+        let mut f = Following::default();
+        f.asked.insert(
+            5,
+            Asked {
+                hub: Arc::from("example.org"),
+                room: "r".into(),
+                key: "k".into(),
+                local: 23,
+                remote: 2,
+            },
+        );
+        let mut grant = RoomEvent::TalkGranted {
+            room: "r".into(),
+            stream: 7,
+            press: 2,
+        };
+        assert!(!f.answer_floor("else.test", &[5], &mut grant));
+        assert!(!f.answer_floor("example.org", &[6], &mut grant));
+        assert!(!f.answer_floor("example.org", &[5, 6], &mut grant));
+        assert!(!f.answer_floor(
+            "example.org",
+            &[5],
+            &mut RoomEvent::Busy {
+                room: "r".into(),
+                press: 1,
+                note: vec![]
+            }
+        ));
+        assert!(!f.answer_floor(
+            "example.org",
+            &[5],
+            &mut RoomEvent::ListenOnly {
+                room: "other".into(),
+                press: Some(2)
+            }
+        ));
+        assert!(!f.cancel(5, 22));
+        assert!(f.answer_floor("example.org", &[5], &mut grant));
+        assert!(matches!(grant, RoomEvent::TalkGranted { press: 23, .. }));
+        assert!(f.asked.is_empty());
+    }
 
     #[test]
     fn a_remote_end_waits_once_for_only_its_remaining_listeners() {

@@ -37,6 +37,7 @@ pub mod restart;
 pub mod rooms;
 pub mod settings;
 mod throttle;
+mod uplink;
 pub mod voice_timing;
 pub mod waiting;
 use voice_timing::{Stage, Start};
@@ -1163,6 +1164,9 @@ pub(crate) async fn run_session(
             user_id,
             key_device.clone(),
         );
+        if idle.is_none() {
+            rooms.set_quic(room_conn);
+        }
         rooms.send(
             room_conn,
             &RoomEvent::Ready {
@@ -1186,6 +1190,7 @@ pub(crate) async fn run_session(
 
     let staff_login = hermod_proto::binding::Id::fresh();
     let mut writer_done = false;
+    let mut last_press = 0;
     loop {
         let msg = tokio::select! {
             msg = next_inbound(&mut inbound, idle) => match msg {
@@ -1201,79 +1206,122 @@ pub(crate) async fn run_session(
         if !state.hub.lock().is_online(conn) {
             break; // the account was disabled
         }
-        // Every message counts, not just room requests, and all the
-        // account's connections together.
-        if let Inbound::Text(_) = &msg
-            && !state.throttle.request(user_id)
-        {
-            state.hub.lock().send(
-                conn,
-                &ServerMessage::Error {
-                    message: "You are sending too fast. Slow down.".into(),
-                },
-            );
-            continue;
-        }
         match msg {
-            Inbound::Text(text) => match ClientMessage::from_json(&text) {
-                Ok(ClientMessage::Room {
-                    request: hermod_proto::RoomRequest::Group { .. },
-                }) if !first_party => {
-                    state.hub.lock().send(
+            Inbound::Text(text) => {
+                use hermod_proto::RoomRequest;
+                let allowed = state.throttle.request(user_id);
+                let decoded = ClientMessage::from_json(&text);
+                if let Ok(
+                    ClientMessage::Room {
+                        request: RoomRequest::TalkStart { press, .. },
+                    }
+                    | ClientMessage::EchoStart { press },
+                ) = &decoded
+                {
+                    if *press <= last_press {
+                        continue;
+                    }
+                    last_press = *press;
+                }
+                if !allowed
+                    && !matches!(
+                        &decoded,
+                        Ok(ClientMessage::Room {
+                            request: RoomRequest::TalkEnd { .. } | RoomRequest::TalkCancel { .. }
+                        } | ClientMessage::EchoCancel { .. }
+                            | ClientMessage::EchoEnd { .. })
+                    )
+                {
+                    let message = "You are sending too fast. Slow down.".to_string();
+                    match decoded {
+                        Ok(ClientMessage::Room {
+                            request: request @ RoomRequest::TalkStart { .. },
+                        }) => state.rooms.lock().send(
+                            room_conn,
+                            &rooms::turned_away(rooms::reply_to(&request), message),
+                        ),
+                        Ok(ClientMessage::EchoStart { press }) => state
+                            .hub
+                            .lock()
+                            .send(conn, &ServerMessage::EchoRefused { press, message }),
+                        _ => state
+                            .hub
+                            .lock()
+                            .send(conn, &ServerMessage::Error { message }),
+                    }
+                    continue;
+                }
+                match decoded {
+                    Ok(ClientMessage::Room {
+                        request: hermod_proto::RoomRequest::Group { .. },
+                    }) if !first_party => {
+                        state.hub.lock().send(
+                            conn,
+                            &ServerMessage::Error {
+                                message: "Use a linked device for channel changes.".into(),
+                            },
+                        );
+                    }
+                    Ok(ClientMessage::Room { request }) => {
+                        // A room another server hosts is that server's.
+                        let request =
+                            federation::route_room(&state, room_conn, user_id, &challenge, request)
+                                .await;
+                        if let Some(request) = request {
+                            rooms::handle(
+                                &state, room_conn, user_id, may_admin, &challenge, request,
+                            )
+                            .await
+                        }
+                    }
+                    Ok(msg) => {
+                        let session = Session {
+                            quic: idle.is_none(),
+                            fresh,
+                            staff_login,
+                            conn,
+                            user_id,
+                            addr: &addr,
+                            name: &name,
+                            device_token,
+                            key_device: key_device.as_deref(),
+                            may_admin,
+                            first_party,
+                        };
+                        handle_message(&state, &session, msg).await
+                    }
+                    Err(e) => state.hub.lock().send(
                         conn,
                         &ServerMessage::Error {
-                            message: "Use a linked device for channel changes.".into(),
+                            message: e.to_string(),
                         },
-                    );
+                    ),
                 }
-                Ok(ClientMessage::Room { request }) => {
-                    // A room another server hosts is that server's.
-                    let request =
-                        federation::route_room(&state, room_conn, user_id, &challenge, request)
-                            .await;
-                    if let Some(request) = request {
-                        rooms::handle(&state, room_conn, user_id, may_admin, &challenge, request)
-                            .await
-                    }
-                }
-                Ok(msg) => {
-                    let session = Session {
-                        fresh,
-                        staff_login,
-                        conn,
-                        user_id,
-                        addr: &addr,
-                        name: &name,
-                        device_token,
-                        key_device: key_device.as_deref(),
-                        may_admin,
-                        first_party,
-                    };
-                    handle_message(&state, &session, msg).await
-                }
-                Err(e) => state.hub.lock().send(
-                    conn,
-                    &ServerMessage::Error {
-                        message: e.to_string(),
-                    },
-                ),
-            },
+            }
             Inbound::Binary(bytes, read) => {
                 // Faster than anyone talks: dropped. A burst after a
                 // stall, as the network hands over what it held, is not.
                 Start::since(read).record(Stage::InputQueue);
-                if !state.throttle.frame(user_id) {
+                let allowed = state.throttle.frame(user_id);
+                if !allowed {
                     Stage::RateLimited.count();
-                } else if !state.hub.lock().audio(conn, &bytes)
-                    && !state
-                        .federation
-                        .as_ref()
-                        .is_some_and(|f| f.audio(&state, room_conn, &bytes))
+                }
+                let Ok(up) = hermod_proto::AudioUp::decode(&bytes) else {
+                    continue;
+                };
+                if up.stream & hermod_proto::ECHO_STREAM != 0 {
+                    if let Some(playback) = state.hub.lock().audio(conn, up, allowed) {
+                        spawn_echo(playback);
+                    }
+                } else if !state
+                    .federation
+                    .as_ref()
+                    .is_some_and(|f| f.audio(&state, room_conn, &up, allowed))
                 {
                     let lock = Start::now();
                     let mut rooms = state.rooms.lock();
                     lock.record(Stage::AudioLock);
-                    rooms.audio(room_conn, &bytes, read);
+                    rooms.audio(room_conn, up, read, allowed);
                 }
             }
             Inbound::Alive => {}
@@ -1327,6 +1375,7 @@ async fn finish_with(tx: OutTx, mut writer: tokio::task::JoinHandle<()>, close: 
 /// Who a logged-in connection is.
 #[derive(Clone, Copy)]
 pub(crate) struct Session<'a> {
+    quic: bool,
     fresh: Option<db::deletion::Fresh>,
     pub(crate) staff_login: hermod_proto::binding::Id,
     pub(crate) conn: ConnId,
@@ -1361,8 +1410,7 @@ fn app_may(msg: &ClientMessage) -> bool {
         | ClientMessage::EndLogin
         | ClientMessage::PushSubscribe { .. }
         | ClientMessage::PushUnsubscribe
-        | ClientMessage::EchoStart
-        | ClientMessage::EchoEnd
+|ClientMessage::EchoStart{..}|ClientMessage::EchoEnd{..}|ClientMessage::EchoCancel{..}
         | ClientMessage::Report { .. }
         | ClientMessage::Room { .. } => true,
         // Needs the admin scope as well, checked on its own.
@@ -1425,6 +1473,7 @@ async fn handle_inner(
     msg: ClientMessage,
 ) -> anyhow::Result<()> {
     let Session {
+        quic,
         fresh,
         staff_login,
         conn,
@@ -1581,7 +1630,7 @@ async fn handle_inner(
         },
         // Handled by the connection loop, which keeps the room budget.
         ClientMessage::Room { .. } => {}
-        ClientMessage::EchoStart => state.hub.lock().echo_start(conn),
+        ClientMessage::EchoStart { press } => state.hub.lock().echo_start(conn, press),
         ClientMessage::SetProfile { data } => {
             // Sealed and signed on the account's devices: the server only
             // keeps it, as it is, within the size limit.
@@ -1747,11 +1796,16 @@ async fn handle_inner(
             };
             send(ServerMessage::ContactTickets { answer });
         }
-        ClientMessage::EchoEnd => {
-            if let Some(playback) = state.hub.lock().echo_end(conn, None) {
+        ClientMessage::EchoEnd { stream, tail } => {
+            if let Some(playback) = state
+                .hub
+                .lock()
+                .echo_release(state, conn, stream, tail, quic)
+            {
                 spawn_echo(playback);
             }
         }
+        ClientMessage::EchoCancel { press } => state.hub.lock().echo_cancel(conn, press),
         ClientMessage::PushSubscribe {
             endpoint,
             p256dh,

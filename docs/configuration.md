@@ -284,7 +284,7 @@ counts instead of `motd` and `motd_file` until `hermod-server motd
   while the connection does well, and longer ones while it does not.
   A shorter packet is heard sooner and takes more data, as the table
   shows: with `10`, voice is heard 10 ms sooner than with `20`, for
-  about 43 kbit/s more from the talker and about 44 kbit/s more to
+  about 44 kbit/s more from the talker and the same increase to
   each person listening, with all overheads. Set `20` or `40` on a
   server with little outgoing bandwidth. With `40`, `standard` goes
   in 40 ms packets and `high` in 20 ms ones, which are the longest it

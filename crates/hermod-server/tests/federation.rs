@@ -138,6 +138,9 @@ async fn servers_with_host(
 /// Someone logged in, keeping what arrived while the test waited for
 /// something else.
 struct Person {
+    press: u32,
+    stream: u32,
+    packets: hermod_proto::voice::PacketWindow,
     phone: Option<Box<groups::Phone>>,
     origin: Option<hermod_proto::federation::ServerKey>,
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -241,6 +244,9 @@ impl Person {
             origin: None,
             account: VecDeque::new(),
             room: VecDeque::new(),
+            press: 0,
+            stream: 0,
+            packets: Default::default(),
             audio: VecDeque::new(),
             challenge: Vec::new(),
             address: hermod_proto::address_key(name, server.domain),
@@ -319,7 +325,15 @@ impl Person {
         })
     }
 
-    async fn send(&mut self, msg: ClientMessage) {
+    async fn send(&mut self, mut msg: ClientMessage) {
+        if let ClientMessage::Room {
+            request: RoomRequest::TalkStart { press, .. },
+        }
+        | ClientMessage::EchoStart { press } = &mut msg
+        {
+            self.press += 1;
+            *press = self.press;
+        }
         self.ws
             .send(Message::Text(msg.to_json().into()))
             .await
@@ -330,6 +344,13 @@ impl Person {
     /// gets the time and a signature, as every device gives one: the
     /// account's own if it has keys. The hub keeps a member's signature
     /// as it comes, and these tests have no devices that check it.
+    async fn release(&mut self) {
+        self.ask(RoomRequest::TalkEnd {
+            stream: self.stream,
+            tail: self.packets.release(),
+        })
+        .await;
+    }
     async fn ask(&mut self, request: RoomRequest) {
         let request = match request {
             RoomRequest::CreateTicket {
@@ -357,7 +378,14 @@ impl Person {
                     ServerMessage::Room {
                         event: RoomEvent::Ready { challenge },
                     } => self.challenge = challenge,
-                    ServerMessage::Room { event } => self.room.push_back(event),
+                    ServerMessage::Room { event } => {
+                        if let RoomEvent::TalkGranted { stream, press, .. } = &event {
+                            assert_eq!(*press, self.press);
+                            self.stream = *stream;
+                            self.packets = Default::default();
+                        }
+                        self.room.push_back(event)
+                    }
                     // Said when another device of the account comes or
                     // goes: no test here reads it.
                     ServerMessage::AccountConnections { .. } => {}
@@ -510,6 +538,7 @@ impl Person {
     ) -> u32 {
         use sha2::Digest;
         self.ask(RoomRequest::TalkStart {
+            press: 0,
             room: key.id(),
             note: note.to_vec(),
             quality,
@@ -527,7 +556,9 @@ impl Person {
     /// Sends audio frames numbered `seqs`, each 20 bytes of `fill`.
     async fn frames(&mut self, seqs: std::ops::Range<u32>, fill: u8) {
         for seq in seqs {
+            self.packets.record(seq);
             let frame = AudioUp {
+                stream: self.stream,
                 seq,
                 payload: vec![fill; 20],
             };
@@ -1245,6 +1276,7 @@ async fn a_message_sealed_in_an_epoch_the_group_left_is_turned_away() {
     sam.ask(write(group.position.epoch - 1, b"old")).await;
     let refused = loop {
         if let RoomEvent::Error {
+            press: None,
             room,
             request,
             message,
@@ -1661,7 +1693,9 @@ async fn a_server_holds_its_own_people_to_what_a_rooms_server_allows() {
     assert_eq!(most, 33);
     let sound = async |person: &mut Person| {
         for seq in 0..100 {
+            person.packets.record(seq);
             let frame = AudioUp {
+                stream: person.stream,
                 seq,
                 payload: vec![7; 165],
             };
@@ -1686,11 +1720,11 @@ async fn a_server_holds_its_own_people_to_what_a_rooms_server_allows() {
     // device: the limit is his account's, not the talk's, so the three
     // talks together get little more through than one may. (What a
     // second lets through besides is 21 packets.)
-    sam.ask(RoomRequest::TalkEnd).await;
+    sam.release().await;
     sam.talk_at(&key, b"sam's note", b"sam's token", VoiceQuality::VeryLow)
         .await;
     sound(&mut sam).await;
-    sam.ask(RoomRequest::TalkEnd).await;
+    sam.release().await;
     // The room's server has let both talks end before the next asks.
     kim.ended().await;
     kim.ended().await;
@@ -1894,6 +1928,7 @@ async fn people_on_three_servers_talk_in_one_room() {
     // While he has the floor, nobody else gets it, wherever they are,
     // and what they send anyway goes nowhere.
     ana.ask(RoomRequest::TalkStart {
+        press: 0,
         room: room.clone(),
         note: b"ana's note".to_vec(),
         quality: hermod_proto::moderation::VoiceQuality::High,
@@ -1904,6 +1939,7 @@ async fn people_on_three_servers_talk_in_one_room() {
     assert_eq!(
         ana.event().await,
         RoomEvent::Busy {
+            press: ana.press,
             room: room.clone(),
             note: b"sam's note".to_vec()
         }
@@ -1913,7 +1949,7 @@ async fn people_on_three_servers_talk_in_one_room() {
 
     // Long enough to be kept, then he lets go.
     tokio::time::sleep(Duration::from_millis(600)).await;
-    sam.ask(RoomRequest::TalkEnd).await;
+    sam.release().await;
     assert_eq!(kim.ended().await, (kim_stream, None));
     assert_eq!(ana.ended().await, (ana_stream, None));
     assert_eq!(tablet.ended().await, (sam_stream, None));
@@ -1971,7 +2007,7 @@ async fn people_on_three_servers_talk_in_one_room() {
     sam.hears_frames(sam_hears, 0..4, 2).await;
     tablet.hears_frames(sam_hears, 0..4, 2).await;
     ana.hears_frames(ana_hears, 0..4, 2).await;
-    kim.ask(RoomRequest::TalkEnd).await;
+    kim.release().await;
     assert_eq!(sam.ended().await.0, sam_hears);
     assert_eq!(ana.ended().await.0, ana_hears);
     assert_ne!(sam_hears, sam_stream);
@@ -2043,7 +2079,7 @@ async fn frames_sent_just_before_letting_go_are_heard() {
         sam.talk(&key, b"note", b"token").await;
         let (kim_stream, _) = kim.started().await;
         sam.frames(0..5, 1).await;
-        sam.ask(RoomRequest::TalkEnd).await;
+        sam.release().await;
         assert_eq!(kim.ended().await.0, kim_stream);
         // What is on its way still counts.
         while kim.pull(Duration::from_millis(300)).await {}
@@ -2085,7 +2121,7 @@ async fn a_voice_message_waits_for_a_server_with_nobody_connected() {
     kim.talk(&key, b"kim's note", b"token").await;
     kim.frames(0..3, 4).await;
     tokio::time::sleep(Duration::from_millis(600)).await;
-    kim.ask(RoomRequest::TalkEnd).await;
+    kim.release().await;
     let at_hub = kim.stored().await;
 
     // It was delivered meanwhile: he finds it when he comes back.
@@ -2189,7 +2225,7 @@ async fn talk_on_another_server_wakes_a_sleeping_device() {
     // While the phone listens, talk wakes nobody.
     kim.talk(&key, b"note", b"token").await;
     phone.started().await;
-    kim.ask(RoomRequest::TalkEnd).await;
+    kim.release().await;
     phone.ended().await;
     assert!(
         tokio::time::timeout(Duration::from_millis(500), pushed.recv())
@@ -2215,7 +2251,7 @@ async fn talk_on_another_server_wakes_a_sleeping_device() {
         .await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     kim.talk(&key, b"note", b"token").await;
-    kim.ask(RoomRequest::TalkEnd).await;
+    kim.release().await;
     let body = tokio::time::timeout(WAIT, pushed.recv())
         .await
         .expect("no push arrived")
@@ -2240,7 +2276,7 @@ async fn talk_on_another_server_wakes_a_sleeping_device() {
         .await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     kim.talk(&key, b"note", b"token").await;
-    kim.ask(RoomRequest::TalkEnd).await;
+    kim.release().await;
     let body = tokio::time::timeout(WAIT, pushed.recv())
         .await
         .expect("no push arrived")
@@ -2923,20 +2959,30 @@ async fn a_hub_gives_the_floor_only_to_a_device_that_asked() {
     hub_says(
         &mut hub,
         &to_sam(RoomEvent::TalkGranted {
+            press: 1,
             room: room.clone(),
             stream: 1,
         }),
     )
     .await;
+    assert!(matches!(
+        hub_hears(&mut hub).await,
+        Some(LinkFrame::TalkEnd {
+            stream: 1,
+            tail: hermod_proto::voice::TalkTail::Empty,
+            ..
+        })
+    ));
     sam.quiet().await;
     // Kim still hears him, and the end of his talking.
     sam.frames(0..3, 7).await;
     kim.hears_frames(stream, 0..3, 7).await;
-    sam.ask(RoomRequest::TalkEnd).await;
+    sam.release().await;
     assert_eq!(kim.ended().await.0, stream);
 
     // He asks the hub for the floor: now its grant is his.
     sam.ask(RoomRequest::TalkStart {
+        press: 0,
         room: room.clone(),
         note: b"note".to_vec(),
         quality: hermod_proto::moderation::VoiceQuality::High,
@@ -2954,6 +3000,7 @@ async fn a_hub_gives_the_floor_only_to_a_device_that_asked() {
     hub_says(
         &mut hub,
         &to_sam(RoomEvent::TalkGranted {
+            press: 1,
             room: room.clone(),
             stream: 2,
         }),
@@ -2965,6 +3012,7 @@ async fn a_hub_gives_the_floor_only_to_a_device_that_asked() {
     hub_says(
         &mut hub,
         &to_sam(RoomEvent::TalkGranted {
+            press: 1,
             room: room.clone(),
             stream: 3,
         }),
@@ -3213,12 +3261,28 @@ async fn voice_latency_across_servers() {
     // The floor: from asking to being told it is given.
     let mut own = Vec::new();
     let mut across = Vec::new();
+    let mut local_end = Vec::new();
+    let mut remote_end = Vec::new();
     for _ in 0..TURNS {
-        for (talker, times) in [(&mut kim, &mut own), (&mut sam, &mut across)] {
+        for (talker, times, ends) in [
+            (&mut kim, &mut own, &mut local_end),
+            (&mut sam, &mut across, &mut remote_end),
+        ] {
             let asked = std::time::Instant::now();
             talker.talk(&key, b"note", b"token").await;
             times.push(asked.elapsed());
-            talker.ask(RoomRequest::TalkEnd).await;
+            talker.frames(0..1, 1).await;
+            let released = std::time::Instant::now();
+            talker.release().await;
+            let tail = ana
+                .find(|e| match e {
+                    RoomEvent::TalkEnded { tail, .. } => Some(tail),
+                    _ => None,
+                })
+                .await;
+            ends.push(released.elapsed());
+            assert_eq!(tail, hermod_proto::voice::TalkTail::FinalSeq(0));
+            assert_eq!(ana.hears_audio().await.seq, 0);
             // Past the turn, and the limit on how often one may ask.
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
@@ -3227,6 +3291,11 @@ async fn voice_latency_across_servers() {
     println!(
         "grant stages over {TURNS} turns each route\n{}",
         hermod_server::voice_timing::summary()
+    );
+    println!("release to listener, one link: {}", spread(&mut local_end));
+    println!(
+        "release to listener, two links: {}",
+        spread(&mut remote_end)
     );
     println!("floor, talker on the hub:            {}", spread(&mut own));
     println!(
@@ -3260,7 +3329,7 @@ async fn voice_latency_across_servers() {
         one.push(b);
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    kim.ask(RoomRequest::TalkEnd).await;
+    kim.release().await;
     println!(
         "frame, hub to a listener on the hub:             {}",
         spread(&mut same)
@@ -3293,7 +3362,7 @@ async fn voice_latency_across_servers() {
         two.push(c);
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    sam.ask(RoomRequest::TalkEnd).await;
+    sam.release().await;
     println!(
         "frame, to another device on the talker's server: {}",
         spread(&mut shortcut)
@@ -3390,7 +3459,7 @@ async fn voice_during_history_and_writer_wait() {
         })
         .await;
     assert_eq!(received, ITEMS);
-    kim.ask(RoomRequest::TalkEnd).await;
+    kim.release().await;
     sam.find(|e| matches!(e, RoomEvent::TalkEnded { .. }).then_some(()))
         .await;
 
@@ -3425,7 +3494,7 @@ async fn voice_during_history_and_writer_wait() {
         );
     }
     println!("{stages}");
-    sam.ask(RoomRequest::TalkEnd).await;
+    sam.release().await;
 }
 
 /// The time to sign with: the clock's, but never the same twice in one
@@ -3597,6 +3666,7 @@ async fn a_channels_staff_act_from_another_server() {
     // Ana talks. Sam takes the floor only with a signature made for
     // this hub, by him, now, and not used before.
     let take = |admin: Vec<u8>| RoomRequest::TalkStart {
+        press: 0,
         room: room.clone(),
         note: b"note".to_vec(),
         quality: hermod_proto::moderation::VoiceQuality::High,
@@ -3631,14 +3701,14 @@ async fn a_channels_staff_act_from_another_server() {
         .await;
     let (_, reason) = ana.ended().await;
     assert!(reason.is_some(), "the floor was taken from her");
-    sam.ask(RoomRequest::TalkEnd).await;
+    sam.release().await;
     ana.ended().await;
     // The same signature again does nothing.
     ana.talk(&key, b"note", b"ana token").await;
     sam.started().await;
     sam.ask(take(field)).await;
     sam.find(busy).await;
-    ana.ask(RoomRequest::TalkEnd).await;
+    ana.release().await;
     sam.ended().await;
 
     // A channel nudge is for its staff.
@@ -5304,7 +5374,7 @@ async fn a_lost_packet_does_not_hold_up_the_audio_behind_it() {
     }
     while kim.pull(Duration::from_millis(500)).await {}
     assert_eq!(heard_seqs(&mut kim), Vec::<u32>::new());
-    sam.ask(RoomRequest::TalkEnd).await;
+    sam.release().await;
     kim.ended().await;
     for person in [&mut kim, &mut sam] {
         while person.pull(Duration::from_millis(200)).await {}
@@ -5332,7 +5402,7 @@ async fn a_lost_packet_does_not_hold_up_the_audio_behind_it() {
     // frames in order, or drop one that is too late to play.
     relay.release();
     sam.hears_frames(stream, 3..4, 2).await;
-    kim.ask(RoomRequest::TalkEnd).await;
+    kim.release().await;
     sam.ended().await;
 }
 
@@ -5404,6 +5474,7 @@ async fn nobody_talks_across_servers_without_a_voice_link() {
     // Sam is refused the floor, and told why, at once.
     let asked = std::time::Instant::now();
     sam.ask(RoomRequest::TalkStart {
+        press: 0,
         room: key.id(),
         note: b"note".to_vec(),
         quality: hermod_proto::moderation::VoiceQuality::High,
@@ -5423,7 +5494,7 @@ async fn nobody_talks_across_servers_without_a_voice_link() {
     sam.started().await;
     kim.frames(0..5, 1).await;
     tokio::time::sleep(Duration::from_millis(600)).await;
-    kim.ask(RoomRequest::TalkEnd).await;
+    kim.release().await;
     sam.ended().await;
     let _ = own;
     while sam.pull(Duration::from_millis(300)).await {}
@@ -7513,6 +7584,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
         assert_eq!(person.find(listeners).await, std::slice::from_ref(&listens));
     }
     let talk = || RoomRequest::TalkStart {
+        press: 0,
         room: room.clone(),
         note: b"note".to_vec(),
         quality: hermod_proto::moderation::VoiceQuality::High,
@@ -7537,7 +7609,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     sam.ask(talk()).await;
     sam.find(|e| matches!(e, RoomEvent::TalkGranted { .. }).then_some(()))
         .await;
-    sam.ask(RoomRequest::TalkEnd).await;
+    sam.release().await;
     // The owner lists Sam as a Listener in the signed rules: the hub
     // holds him to them from another server too.
     kim.ask(RoomRequest::SetPolicy {

@@ -25,6 +25,15 @@ pub(crate) enum Stage {
     WebSocket,
     Datagram,
     StreamFallback,
+    #[cfg(feature = "voice-timing")]
+    DeviceRelease,
+    #[cfg(feature = "voice-timing")]
+    LinkRelease,
+    #[cfg(feature = "voice-timing")]
+    DeviceExpired,
+    #[cfg(feature = "voice-timing")]
+    LinkExpired,
+    StrayAudio,
     RateLimited,
     RejectedFrame,
     SendFailed,
@@ -131,7 +140,13 @@ mod enabled {
             let _ = write!(out, "{stage:?} n={}", h.len());
             if !matches!(
                 stage,
-                Stage::RateLimited | Stage::RejectedFrame | Stage::SendFailed | Stage::OverBudget
+                Stage::RateLimited
+                    | Stage::RejectedFrame
+                    | Stage::SendFailed
+                    | Stage::OverBudget
+                    | Stage::DeviceExpired
+                    | Stage::LinkExpired
+                    | Stage::StrayAudio
             ) {
                 let _ = write!(out, " median={}us", h.value_at_quantile(0.5));
                 if h.len() >= 20 {

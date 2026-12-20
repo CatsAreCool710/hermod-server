@@ -142,6 +142,9 @@ struct RoomConn {
     /// How its talk's sound has passed through, for the log.
     voice_timing: VoiceTiming,
     voice_packets: hermod_proto::voice::PacketWindow,
+    input: crate::uplink::Input,
+    audience: u32,
+    quic: bool,
     /// When the server last cut this connection's turn for its length.
     cut_at: Option<Instant>,
     /// The account is invisible: the room's other connections are not
@@ -225,6 +228,7 @@ struct Carrying {
 pub struct Rooms {
     next_conn: RoomConnId,
     next_stream: u32,
+    retiring_through: Option<RoomConnId>,
     conns: HashMap<RoomConnId, RoomConn>,
     rooms: HashMap<String, LiveRoom>,
     /// How much sound each connected account's talks may send, by the
@@ -379,11 +383,32 @@ impl Rooms {
             .is_some_and(|relay| relay.followed.read().contains_key(room))
     }
 
-    /// A stream number no turn here has now: for a turn in a room
-    /// another server hosts, whose own numbers mean nothing here.
-    pub fn new_stream(&mut self) -> u32 {
-        self.next_stream = self.next_stream.wrapping_add(1) & !ECHO_STREAM;
-        self.next_stream
+    /// Drain old transports before reusing any room number.
+    pub fn new_stream(&mut self) -> Option<u32> {
+        if self.next_stream == ECHO_STREAM - 1 {
+            let through = *self.retiring_through.get_or_insert(self.next_conn);
+            let mut draining = false;
+            for (_, c) in self.conns.iter().filter(|(id, _)| **id <= through) {
+                let (Sink::Device(tx) | Sink::Link { tx, .. }) = &c.tx;
+                let _ = tx.send(Outbound::Close);
+                draining = true;
+            }
+            if draining {
+                return None;
+            }
+            self.next_stream = 0;
+            self.retiring_through = None;
+        }
+        self.next_stream += 1;
+        Some(self.next_stream)
+    }
+    pub fn set_quic(&mut self, conn: RoomConnId) {
+        if let Some(c) = self.conns.get_mut(&conn) {
+            c.quic = true;
+        }
+    }
+    pub fn datagrams(&self, conn: RoomConnId) -> bool {
+        self.conns.get(&conn).is_some_and(|c| c.quic)
     }
 
     /// Sends an audio frame to one device's connection.
@@ -416,6 +441,9 @@ impl Rooms {
                 voice_limit: None,
                 voice_timing: VoiceTiming::default(),
                 voice_packets: Default::default(),
+                input: Default::default(),
+                audience: 0,
+                quic: false,
                 cut_at: None,
                 hidden: false,
                 keeps: HashMap::new(),
@@ -1470,6 +1498,7 @@ impl Rooms {
     pub(crate) fn talk_start(
         &mut self,
         conn: RoomConnId,
+        press: u32,
         room: &str,
         permit: &crate::db::Permit,
         note: Vec<u8>,
@@ -1484,6 +1513,7 @@ impl Rooms {
             self.send(
                 conn,
                 &RoomEvent::Error {
+                    press: Some(press),
                     room: Some(room.into()),
                     request: Some("talk_start".into()),
                     message: "Open the conversation first.".into(),
@@ -1502,6 +1532,7 @@ impl Rooms {
             self.send(
                 conn,
                 &RoomEvent::Error {
+                    press: Some(press),
                     room: Some(room.to_string()),
                     request: Some("talk_start".into()),
                     message: format!(
@@ -1513,16 +1544,29 @@ impl Rooms {
             return None;
         }
         if let Some((talking_in, stream, _)) = &c.talk {
-            if talking_in == room {
-                let event = RoomEvent::TalkGranted {
-                    room: room.to_string(),
-                    stream: *stream,
-                };
-                self.send(conn, &event);
+            if talking_in == room && c.input.press == press && !c.input.ending() {
+                self.send(
+                    conn,
+                    &RoomEvent::TalkGranted {
+                        press,
+                        room: room.into(),
+                        stream: *stream,
+                    },
+                );
+            } else if c.input.ending() || talking_in == room {
+                self.send(
+                    conn,
+                    &RoomEvent::Busy {
+                        press,
+                        room: room.into(),
+                        note: Vec::new(),
+                    },
+                );
             } else {
                 self.send(
                     conn,
                     &RoomEvent::Error {
+                        press: Some(press),
                         room: Some(room.into()),
                         request: Some("talk_start".into()),
                         message: "You are already talking in another conversation.".into(),
@@ -1535,6 +1579,7 @@ impl Rooms {
             self.send(
                 conn,
                 &RoomEvent::Error {
+                    press: Some(press),
                     room: Some(room.into()),
                     request: Some("talk_start".into()),
                     message: "You reached the talk time limit. Wait a moment before talking again."
@@ -1554,6 +1599,7 @@ impl Rooms {
                 self.send(
                     conn,
                     &RoomEvent::Error {
+                        press: Some(press),
                         room: Some(room.to_string()),
                         request: Some("talk_start".into()),
                         message: "Someone with a higher role in this channel is talking.".into(),
@@ -1566,15 +1612,26 @@ impl Rooms {
         let live = self.rooms.get_mut(room)?;
         if let Some((_, _, holder_note)) = &live.talker {
             let event = RoomEvent::Busy {
+                press,
                 room: room.to_string(),
                 note: holder_note.clone(),
             };
             self.send(conn, &event);
             return None;
         }
-        // Echo's streams have the top bit; rooms' never do.
-        self.next_stream = self.next_stream.wrapping_add(1) & !ECHO_STREAM;
-        let stream = self.next_stream;
+        let Some(stream) = self.new_stream() else {
+            self.send(
+                conn,
+                &RoomEvent::Busy {
+                    press,
+                    room: room.into(),
+                    note: Vec::new(),
+                },
+            );
+            return None;
+        };
+        let live = self.rooms.get_mut(room)?;
+        let audience = live.next_sub;
         live.talker = Some((conn, stream, note.clone()));
         live.permit = Some(permit.clone());
         live.recording = live
@@ -1588,9 +1645,12 @@ impl Rooms {
         c.voice_limit = limit;
         c.voice_timing = VoiceTiming::default();
         c.voice_packets = Default::default();
+        c.input = crate::uplink::Input::new(press);
+        c.audience = audience;
         self.send(
             conn,
             &RoomEvent::TalkGranted {
+                press,
                 room: room.to_string(),
                 stream,
             },
@@ -1616,6 +1676,7 @@ impl Rooms {
         let Some((room, stream, _)) = c.talk.take() else {
             return;
         };
+        c.input = Default::default();
         std::mem::take(&mut c.voice_timing).log(stream);
         let reason = match end {
             End::Release => None,
@@ -1650,9 +1711,72 @@ impl Rooms {
         }
     }
 
-    /// A packet of a talk's sound, read off its connection at `read`:
-    /// handed on to everyone else in the room.
-    pub fn audio(&mut self, conn: RoomConnId, bytes: &[u8], read: Instant) {
+    fn expire_release(&mut self, conn: RoomConnId, stream: u32) {
+        if self
+            .conns
+            .get(&conn)
+            .is_some_and(|c| c.input.expired() && c.talk.as_ref().is_some_and(|t| t.1 == stream))
+        {
+            self.talk_end(conn, End::Release);
+        }
+    }
+    pub(crate) fn cancel(&mut self, conn: RoomConnId, press: u32) {
+        if self
+            .conns
+            .get(&conn)
+            .is_some_and(|c| c.input.press == press)
+        {
+            self.talk_end(conn, End::Cut(None));
+        }
+    }
+    pub(crate) fn release(
+        &mut self,
+        state: &AppState,
+        conn: RoomConnId,
+        stream: u32,
+        tail: hermod_proto::voice::TalkTail,
+        route: crate::uplink::Route,
+    ) {
+        let Some(c) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        let Some((room, id, _)) = &c.talk else { return };
+        if *id != stream {
+            return;
+        }
+        if let Some(r) = self
+            .rooms
+            .get_mut(room)
+            .and_then(|live| live.recording.as_mut())
+        {
+            r.finish();
+        }
+        let rooms = Arc::downgrade(&state.rooms);
+        if c.input.release(tail, route, move || {
+            if let Some(rooms) = rooms.upgrade() {
+                rooms.lock().expire_release(conn, stream);
+            }
+        }) {
+            self.talk_end(
+                conn,
+                if tail == hermod_proto::voice::TalkTail::Cut {
+                    End::Cut(None)
+                } else {
+                    End::Release
+                },
+            );
+        }
+    }
+    /// Check the stream under the room lock before touching either receipt.
+    pub fn audio(&mut self, conn: RoomConnId, up: AudioUp, read: Instant, allowed: bool) {
+        let seq = up.seq;
+        self.expire_release(conn, up.stream);
+        if !self.conns.get(&conn).is_some_and(|c| {
+            c.talk.as_ref().is_some_and(|t| t.1 == up.stream) && c.input.accepts(seq)
+        }) {
+            Stage::StrayAudio.count();
+            return;
+        }
         let Some(permit) = self
             .conns
             .get(&conn)
@@ -1663,25 +1787,26 @@ impl Rooms {
             return;
         };
         if permit
-            .send(|| self.relay_audio(conn, bytes, read))
+            .send(|| self.relay_audio(conn, up, read, allowed))
             .is_none()
+            && let Some((room, _, _)) = self.conns.get(&conn).and_then(|c| c.talk.as_ref())
+            && let Some(live) = self.rooms.get_mut(room)
         {
-            if let Some((room, _, _)) = self.conns.get(&conn).and_then(|c| c.talk.as_ref())
-                && let Some(live) = self.rooms.get_mut(room)
-            {
-                live.recording = None;
-                if live.publishing_rules.strong_count() > 0 && !permit.expired(history::now()) {
-                    return;
-                }
+            live.recording = None;
+            if live.publishing_rules.strong_count() == 0 || permit.expired(history::now()) {
+                self.talk_end(conn, End::Cut(Some(PAUSED)));
+                return;
             }
-            self.talk_end(conn, End::Cut(Some(PAUSED)));
+        }
+        if self
+            .conns
+            .get_mut(&conn)
+            .is_some_and(|c| c.input.processed(seq))
+        {
+            self.talk_end(conn, End::Release);
         }
     }
-
-    fn relay_audio(&mut self, conn: RoomConnId, bytes: &[u8], read: Instant) {
-        let Ok(up) = AudioUp::decode(bytes) else {
-            return;
-        };
+    fn relay_audio(&mut self, conn: RoomConnId, up: AudioUp, read: Instant, allowed: bool) {
         // Frames outside a talk turn are stragglers; dropped.
         let Some(c) = self.conns.get(&conn) else {
             return;
@@ -1691,8 +1816,10 @@ impl Rooms {
         };
         // More sound than the highest quality sends, or in more
         // packets than the shortest allowed make: dropped.
-        if let Some(limit) = &c.voice_limit
-            && !limit.fits(up.payload.len())
+        if !allowed
+            || c.voice_limit
+                .as_ref()
+                .is_some_and(|limit| !limit.fits(up.payload.len()))
         {
             if let Some(c) = self.conns.get_mut(&conn) {
                 c.voice_timing.dropped += 1;
@@ -1723,7 +1850,12 @@ impl Rooms {
         };
         // One copy for each other server, however many listen there.
         let mut sent: Vec<u64> = Vec::new();
-        for target in live.subs.values().filter(|c| **c != conn) {
+        for target in live
+            .subs
+            .range(..=c.audience)
+            .map(|(_, conn)| conn)
+            .filter(|c| **c != conn)
+        {
             match self.conns.get(target).map(|c| &c.tx) {
                 Some(Sink::Device(tx)) => {
                     let _ = tx.send(Outbound::Binary(frame.clone()));
@@ -1744,6 +1876,20 @@ impl Rooms {
         }
     }
 
+    /// A replacement voice connection cannot inherit a floor or its timer.
+    pub(crate) fn voice_changed(&mut self, voice: &crate::federation::Voice) {
+        let active: Vec<_> = self
+            .conns
+            .iter()
+            .filter_map(|(&id, c)| {
+                (c.talk.is_some() && matches!(&c.tx,Sink::Link{voice:src,..} if src.same(voice)))
+                    .then_some(id)
+            })
+            .collect();
+        for id in active {
+            self.talk_end(id, End::Cut(Some("voice link closed")));
+        }
+    }
     /// Cut every live turn when the server stops.
     pub fn end_talks(&mut self) {
         let talking: Vec<RoomConnId> = self
@@ -1916,14 +2062,14 @@ async fn answer(
 /// request for the floor answers a wait in one room. A transport
 /// error for a mutation prompts a Status check for that submission.
 pub(crate) enum ReplyTo {
-    Talk(String),
+    Talk(String, u32),
     Change(hermod_proto::record::Digest),
     Other,
 }
 
 pub(crate) fn reply_to(request: &RoomRequest) -> ReplyTo {
     match request {
-        RoomRequest::TalkStart { room, .. } => ReplyTo::Talk(room.clone()),
+        RoomRequest::TalkStart { room, press, .. } => ReplyTo::Talk(room.clone(), *press),
         RoomRequest::Group { action, .. } => group_reply(action),
         _ => ReplyTo::Other,
     }
@@ -1938,7 +2084,8 @@ pub(crate) fn group_reply(action: &hermod_proto::wire::Request) -> ReplyTo {
 
 pub(crate) fn turned_away(reply: ReplyTo, message: String) -> RoomEvent {
     match reply {
-        ReplyTo::Talk(room) => RoomEvent::Error {
+        ReplyTo::Talk(room, press) => RoomEvent::Error {
+            press: Some(press),
             room: Some(room),
             request: Some("talk_start".into()),
             message,
@@ -1951,6 +2098,7 @@ pub(crate) fn turned_away(reply: ReplyTo, message: String) -> RoomEvent {
             }),
         },
         ReplyTo::Other => RoomEvent::Error {
+            press: None,
             room: None,
             request: None,
             message,
@@ -2101,7 +2249,8 @@ fn not_for_remote(request: &RoomRequest) -> Option<&'static str> {
         | R::SeenGet { .. }
         | R::Remove { .. }
         | R::TalkStart { .. }
-        | R::TalkEnd
+        | R::TalkEnd { .. }
+        | R::TalkCancel { .. }
         | R::SetPolicy { .. }
         | R::SetAdmins { .. }
         | R::SetWelcome { .. }
@@ -2207,7 +2356,28 @@ async fn handle_inner(
         remote: who.remote,
     };
     let db = &state.db;
-    let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
+    let floor = if let RoomRequest::TalkStart { room, press, .. } = &request {
+        Some((room.clone(), *press))
+    } else {
+        None
+    };
+    let send = |mut event: RoomEvent| {
+        if let (
+            Some((key, id)),
+            RoomEvent::Error {
+                room,
+                request,
+                press,
+                ..
+            },
+        ) = (&floor, &mut event)
+        {
+            *room = Some(key.clone());
+            *request = Some("talk_start".into());
+            *press = Some(*id);
+        }
+        state.rooms.lock().send(conn, &event)
+    };
     let open = |room: &str| state.rooms.lock().is_open(conn, room);
     let session = |room: &str| {
         state
@@ -2219,6 +2389,7 @@ async fn handle_inner(
     };
     let paused = |room: &str, request: &str| {
         send(RoomEvent::Error {
+            press: None,
             room: Some(room.into()),
             request: Some(request.into()),
             message: PAUSED.into(),
@@ -2233,6 +2404,7 @@ async fn handle_inner(
         && state.rooms.lock().is_moved(room)
     {
         return Ok(send(RoomEvent::Error {
+            press: None,
             room: None,
             request: None,
             message: "The channel moved. Open it again.".into(),
@@ -2242,6 +2414,7 @@ async fn handle_inner(
         && let Some(message) = not_for_remote(&request)
     {
         return Ok(send(RoomEvent::Error {
+            press: None,
             room: None,
             request: None,
             message: message.into(),
@@ -2259,6 +2432,7 @@ async fn handle_inner(
                 || (who.remote && hub.is_none())
             {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "That request belongs on another server.".into(),
@@ -2282,6 +2456,7 @@ async fn handle_inner(
                 }),
                 None if poll => {}
                 None => send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: Some("group".into()),
                     message: "That request needs a current device, channel and account.".into(),
@@ -2297,6 +2472,7 @@ async fn handle_inner(
                 Ok(placed) => placed,
                 Err(message) => {
                     return Ok(send(RoomEvent::Error {
+                        press: None,
                         room: None,
                         request: None,
                         message,
@@ -2402,6 +2578,7 @@ async fn handle_inner(
         RoomRequest::LogConsistency { domain, sizes } => {
             if sizes.len() > 2 {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: Some("log_consistency".into()),
                     message: "Something went wrong (ask about two sizes at most). Try again."
@@ -2461,6 +2638,7 @@ async fn handle_inner(
                 Ok(placed) => placed,
                 Err(message) => {
                     return Ok(send(RoomEvent::Error {
+                        press: None,
                         room: None,
                         request: None,
                         message,
@@ -2570,6 +2748,7 @@ async fn handle_inner(
             signature,
         } => {
             let err = |message: String| RoomEvent::Error {
+                press: None,
                 room: Some(room.clone()),
                 request: Some("list_channel".into()),
                 message,
@@ -2644,6 +2823,7 @@ async fn handle_inner(
         }
         RoomRequest::UnlistChannel { room, signature } => {
             let err = |message: &str| RoomEvent::Error {
+                press: None,
                 room: Some(room.clone()),
                 request: Some("unlist_channel".into()),
                 message: message.into(),
@@ -2678,6 +2858,7 @@ async fn handle_inner(
                 Ok(placed) => placed,
                 Err(message) => {
                     return Ok(send(RoomEvent::Error {
+                        press: None,
                         room: None,
                         request: Some("ask_to_join".into()),
                         message,
@@ -2734,6 +2915,7 @@ async fn handle_inner(
             signature,
         } => {
             let err = |message: &str| RoomEvent::Error {
+                press: None,
                 room: Some(room.clone()),
                 request: Some("answer_join_request".into()),
                 message: message.into(),
@@ -2761,6 +2943,7 @@ async fn handle_inner(
         } => {
             if db.is_restricted(user_id).await? {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: crate::actions::restricted_words(&state.config.domain),
@@ -2772,6 +2955,7 @@ async fn handle_inner(
             let (name, reach) = match state.config.place_channel_reach(&name) {
                 Ok((_, Some(domain), _)) => {
                     return Ok(send(RoomEvent::Error {
+                        press: None,
                         room: None,
                         request: None,
                         message: format!("{} is on another server ({domain}).", query.trim()),
@@ -2780,6 +2964,7 @@ async fn handle_inner(
                 Ok((name, None, typed)) => (name, typed.unwrap_or(crate::db::reach_of(!federated))),
                 Err(message) => {
                     return Ok(send(RoomEvent::Error {
+                        press: None,
                         room: None,
                         request: None,
                         message,
@@ -2790,6 +2975,7 @@ async fn handle_inner(
                 Ok(name) => name,
                 Err(message) => {
                     return Ok(send(RoomEvent::Error {
+                        press: None,
                         room: None,
                         request: None,
                         message,
@@ -2798,6 +2984,7 @@ async fn handle_inner(
             };
             if reach == Reach::Federated && state.federation.is_none() {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: NO_OTHER_SERVERS.into(),
@@ -2805,6 +2992,7 @@ async fn handle_inner(
             }
             if reach == Reach::Federated && who.local {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: local_account_refusal(&state.config.domain),
@@ -2816,6 +3004,7 @@ async fn handle_inner(
             let Some(first) = first_state(&room, roster, rules, false, &state.config.domain, reach)
             else {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Those are not this channel's first staff list or rules.".into(),
@@ -2826,6 +3015,7 @@ async fn handle_inner(
                 && let Some(message) = local_on_staff(state, &admins.roster.admins).await?
             {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message,
@@ -2834,6 +3024,7 @@ async fn handle_inner(
             let role = who.role(state).await?;
             if !hermod_proto::ChannelRules::can_create_public(role) {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Only server Admins and Owners can create public channels.".into(),
@@ -2877,6 +3068,7 @@ async fn handle_inner(
                     })
                 }
                 Err(message) => send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message,
@@ -2893,6 +3085,7 @@ async fn handle_inner(
             let reach = crate::db::reach_of(!federated);
             if federated && state.federation.is_none() {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: NO_OTHER_SERVERS.into(),
@@ -2900,6 +3093,7 @@ async fn handle_inner(
             }
             if federated && who.local {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: local_account_refusal(&state.config.domain),
@@ -2908,6 +3102,7 @@ async fn handle_inner(
             let Some(first) = first_state(&room, roster, rules, true, &state.config.domain, reach)
             else {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Those are not this channel's first staff list or rules.".into(),
@@ -2918,6 +3113,7 @@ async fn handle_inner(
                 && let Some(message) = local_on_staff(state, &admins.roster.admins).await?
             {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message,
@@ -2925,6 +3121,7 @@ async fn handle_inner(
             }
             if !RoomKind::Private.matches(&auth_key, &room) {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Invalid conversation ID.".into(),
@@ -2933,6 +3130,7 @@ async fn handle_inner(
             let role = who.role(state).await?;
             if !state.settings().channels.private.allow(role) {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: makers_refusal(state.settings().channels.private, "invite-only"),
@@ -2961,11 +3159,13 @@ async fn handle_inner(
                     send(RoomEvent::PrivateChannel { room })
                 }
                 Ok(false) => send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "That conversation already exists.".into(),
                 }),
                 Err(message) => send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message,
@@ -2980,6 +3180,7 @@ async fn handle_inner(
         } => {
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
                     message: "Open the conversation first.".into(),
@@ -2987,6 +3188,7 @@ async fn handle_inner(
             }
             if data.len() > MAX_SEALED_WELCOME {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
                     message: "That welcome message is too long.".into(),
@@ -2994,6 +3196,7 @@ async fn handle_inner(
             }
             if !state.throttle.edit(user_id) {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
                     message: "Too many welcome message changes. Wait a minute.".into(),
@@ -3002,6 +3205,7 @@ async fn handle_inner(
             let _writing = state.room_locks.lock(&room).await;
             let Some((_, channel)) = db.channel_by_room(&room).await? else {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
                     message: "Only channels have a welcome message.".into(),
@@ -3015,6 +3219,7 @@ async fn handle_inner(
                 .and_then(|p| p.welcome);
             if pinned.is_none() {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
                     message: "This channel's rules have no welcome message.".into(),
@@ -3022,6 +3227,7 @@ async fn handle_inner(
             }
             if db.room_epoch(&room).await? != Some(epoch) {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
                     message: "This conversation changed while you were sending. Try again.".into(),
@@ -3073,6 +3279,7 @@ async fn handle_inner(
             // says nothing of what it is: one that is not, no app made.
             if data.len() != MAX_NOTE {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "That note is not the size every note is. Update the app.".into(),
@@ -3080,6 +3287,7 @@ async fn handle_inner(
                 return Ok(());
             }
             let error = |message: String| RoomEvent::Error {
+                press: None,
                 room: None,
                 request: None,
                 message,
@@ -3178,6 +3386,7 @@ async fn handle_inner(
             let watch = watch.filter(|_| !who.remote);
             if !valid_room(&room) {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Invalid conversation ID.".into(),
@@ -3186,6 +3395,7 @@ async fn handle_inner(
             }
             if watch.as_ref().is_some_and(|w| w.len() > MAX_WATCH) {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "That notification subscription is too long.".into(),
@@ -3197,6 +3407,7 @@ async fn handle_inner(
             let now = u64::try_from(history::now()).unwrap_or(0);
             if who.remote && at.is_some_and(|at| at.abs_diff(now) > REMOTE_PROOF_SECONDS) {
                 send(RoomEvent::Error {
+                    press: None,
                     room: Some(room),
                     request: Some("open".into()),
                     message: WRONG_CLOCK.into(),
@@ -3215,6 +3426,7 @@ async fn handle_inner(
                     || db.hidden_from_other_servers(&room).await?)
             {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: NO_ACCESS.into(),
@@ -3242,6 +3454,7 @@ async fn handle_inner(
             };
             if !proved {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: NO_ACCESS.into(),
@@ -3296,6 +3509,7 @@ async fn handle_inner(
                         .await?)
             {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: NO_ACCESS.into(),
@@ -3338,6 +3552,7 @@ async fn handle_inner(
             };
             if hidden {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: NO_ACCESS.into(),
@@ -3373,6 +3588,7 @@ async fn handle_inner(
             let public_channel = found.as_ref().is_some_and(|(name, _)| name.is_some());
             if is_channel {
                 let refuse = |message: &str| RoomEvent::Error {
+                    press: None,
                     room: Some(room.clone()),
                     request: Some("open".into()),
                     message: message.into(),
@@ -3597,6 +3813,7 @@ async fn handle_inner(
             };
             let Some((sub, others)) = opened else {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Too many conversations open.".into(),
@@ -3744,6 +3961,7 @@ async fn handle_inner(
             signature,
         } => {
             let err = |message: &str| RoomEvent::Error {
+                press: None,
                 room: Some(room.clone()),
                 request: Some("create_ticket".into()),
                 message: message.into(),
@@ -3868,6 +4086,7 @@ async fn handle_inner(
         RoomRequest::ListTickets { room, signature } => {
             if ticket_rules(state, conn, &room).await?.is_none() {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: Some(room),
                     request: Some("list_tickets".into()),
                     message: TICKETS_NOT_HERE.into(),
@@ -3887,6 +4106,7 @@ async fn handle_inner(
             signature,
         } => {
             let err = |message: &str| RoomEvent::Error {
+                press: None,
                 room: Some(room.clone()),
                 request: Some("revoke_ticket".into()),
                 message: message.into(),
@@ -3912,6 +4132,7 @@ async fn handle_inner(
         }
         RoomRequest::RevokeTickets { room, signature } => {
             let err = |message: &str| RoomEvent::Error {
+                press: None,
                 room: Some(room.clone()),
                 request: Some("revoke_tickets".into()),
                 message: message.into(),
@@ -3930,6 +4151,7 @@ async fn handle_inner(
         }
         RoomRequest::KeepGuest { room, action } => {
             let err = |message: &str| RoomEvent::Error {
+                press: None,
                 room: Some(room.clone()),
                 request: Some("keep_guest".into()),
                 message: message.into(),
@@ -3962,6 +4184,7 @@ async fn handle_inner(
         }
         RoomRequest::ClearListener { room, action } => {
             let err = |message: &str| RoomEvent::Error {
+                press: None,
                 room: Some(room.clone()),
                 request: Some("clear_listener".into()),
                 message: message.into(),
@@ -4008,6 +4231,7 @@ async fn handle_inner(
         RoomRequest::Close { room } => {
             if !open(&room) {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Open the conversation first.".into(),
@@ -4021,6 +4245,7 @@ async fn handle_inner(
                     .await?
             {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "That conversation cannot be closed.".into(),
@@ -4032,6 +4257,7 @@ async fn handle_inner(
         RoomRequest::Post { room, to, data } => {
             if data.len() > MAX_NOTE {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "That request is too large.".into(),
@@ -4051,6 +4277,7 @@ async fn handle_inner(
             }
         }
         RoomRequest::TalkStart {
+            press,
             room,
             note,
             quality,
@@ -4061,18 +4288,23 @@ async fn handle_inner(
             let grant = Start::now();
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
+                    press: Some(press),
                     room: Some(room),
                     request: Some("talk_start".into()),
                     message: "Open the conversation first.".into(),
                 }));
             }
             if state.rooms.lock().listens_only(&room, conn) {
-                return Ok(send(RoomEvent::ListenOnly { room }));
+                return Ok(send(RoomEvent::ListenOnly {
+                    room,
+                    press: Some(press),
+                }));
             }
             let owner = owner.filter(|o| o.len() == OWNER_LEN);
             let takeover = admin.and_then(|sig| signer_level(state, by, &room, "talk", &sig));
             if note.len() > MAX_NOTE {
                 send(RoomEvent::Error {
+                    press: Some(press),
                     room: Some(room),
                     request: Some("talk_start".into()),
                     message: "That request is too large.".into(),
@@ -4095,9 +4327,21 @@ async fn handle_inner(
                 lock.record(Stage::FloorLock);
                 let check = Start::now();
                 rooms.stop_paused();
+                if let Some((speaker, stream, _)) =
+                    rooms.rooms.get(&room).and_then(|l| l.talker.as_ref())
+                {
+                    let (id, n) = (*speaker, *stream);
+                    rooms.expire_release(id, n);
+                }
+                if let Some((_, stream, _)) = rooms.conns.get(&conn).and_then(|c| c.talk.as_ref()) {
+                    let n = *stream;
+                    rooms.expire_release(conn, n);
+                }
                 check.record(Stage::CheckPaused);
                 let Some(accepted) = permit.send(|| {
-                    rooms.talk_start(conn, &room, &permit, note, takeover, owner, quality, limits)
+                    rooms.talk_start(
+                        conn, press, &room, &permit, note, takeover, owner, quality, limits,
+                    )
                 }) else {
                     drop(rooms);
                     return Ok(paused(&room, "talk_start"));
@@ -4119,7 +4363,18 @@ async fn handle_inner(
                 tokio::spawn(crate::push::talk(state.clone(), room, listening));
             }
         }
-        RoomRequest::TalkEnd => state.rooms.lock().talk_end(conn, End::Release),
+        RoomRequest::TalkEnd { stream, tail } => {
+            let mut rooms = state.rooms.lock();
+            let quic = rooms.datagrams(conn);
+            rooms.release(
+                state,
+                conn,
+                stream,
+                tail,
+                crate::uplink::Route::Device { quic },
+            );
+        }
+        RoomRequest::TalkCancel { press } => state.rooms.lock().cancel(conn, press),
         RoomRequest::DueRefused { room, id, reason } => {
             if open(&room) {
                 crate::dues::refused(state, conn, &room, id, reason).await?;
@@ -4128,6 +4383,7 @@ async fn handle_inner(
         RoomRequest::Kick { room, action } => {
             if !open(&room) {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Open the conversation first.".into(),
@@ -4138,6 +4394,7 @@ async fn handle_inner(
             // now, for the members' devices to check too.
             let Some(level) = action_level(state, &room, &action, ActionKind::Kick) else {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Only channel staff can do that.".into(),
@@ -4153,6 +4410,7 @@ async fn handle_inner(
             // only on those below.
             if db.signed_kick(&room, &action, history::now()).await? == Some(false) {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: Some(room),
                     request: Some("kick".into()),
                     message: KICK_REFUSED.into(),
@@ -4172,6 +4430,7 @@ async fn handle_inner(
             };
             let Some(watches) = watches else {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: Some(room),
                     request: Some("kick".into()),
                     message: KICK_REFUSED.into(),
@@ -4200,6 +4459,7 @@ async fn handle_inner(
         RoomRequest::SetPolicy { room, policy } => {
             if !open(&room) {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Open the conversation first.".into(),
@@ -4208,6 +4468,7 @@ async fn handle_inner(
             }
             if policy.policy.len() > MAX_POLICY_BYTES {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Those channel settings are too long.".into(),
@@ -4217,6 +4478,7 @@ async fn handle_inner(
             let _writing = state.room_locks.lock(&room).await;
             let Some((name, Some(mut current))) = db.channel_by_room(&room).await? else {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "This channel has no staff.".into(),
@@ -4225,6 +4487,7 @@ async fn handle_inner(
             };
             let Some(admins) = current.admins(None) else {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "This channel has no staff.".into(),
@@ -4251,6 +4514,7 @@ async fn handle_inner(
                     return Ok(());
                 }
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: RULES_REFUSED.into(),
@@ -4260,6 +4524,7 @@ async fn handle_inner(
             let version = policy_version(&current);
             if rules.room != room {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Those rules are for another channel.".into(),
@@ -4269,6 +4534,7 @@ async fn handle_inner(
             let reach = crate::db::reach_of(db.channel_is_local(&room).await?);
             if let Some(message) = unfit(&rules, &state.config.domain, reach) {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: message.into(),
@@ -4280,6 +4546,7 @@ async fn handle_inner(
             // channel to another room changes it.
             if rules.private != name.is_none() {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: if rules.private {
@@ -4303,6 +4570,7 @@ async fn handle_inner(
             }
             if bans_a_peer(&admins.roster.admins, &policy.by, before.as_ref(), &rules) {
                 send(RoomEvent::Error {
+                    press: None,
                     room: Some(room),
                     request: Some("ban".into()),
                     message: BAN_REFUSED.into(),
@@ -4346,6 +4614,7 @@ async fn handle_inner(
             policy,
         } => {
             let err = |message: &str| RoomEvent::Error {
+                press: None,
                 room: None,
                 request: None,
                 message: message.into(),
@@ -4458,6 +4727,7 @@ async fn handle_inner(
         } => {
             if !open(&room) {
                 send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Open the conversation first.".into(),
@@ -4471,6 +4741,7 @@ async fn handle_inner(
                         state.rooms.lock().listen(conn, &room, Some(watch));
                     } else {
                         send(RoomEvent::Error {
+                            press: None,
                             room: None,
                             request: None,
                             message: NO_MORE_WATCHES.into(),
@@ -4478,6 +4749,7 @@ async fn handle_inner(
                     }
                 }
                 Err(message) => send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message,
@@ -4493,6 +4765,7 @@ async fn handle_inner(
         RoomRequest::Seen { room, item } => {
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Open the conversation first.".into(),
@@ -4500,6 +4773,7 @@ async fn handle_inner(
             }
             if item.data.len() > MAX_SEEN_ITEM {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "That request is too large.".into(),
@@ -4507,6 +4781,7 @@ async fn handle_inner(
             }
             if is_channel_room(db, &room).await? {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: Some(room),
                     request: Some("seen".into()),
                     message: SEEN_CONTACTS_ONLY.into(),
@@ -4557,16 +4832,18 @@ async fn handle_inner(
         RoomRequest::Nudge { room, data, admin } => {
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Open the conversation first.".into(),
                 }));
             }
             if state.rooms.lock().listens_only(&room, conn) {
-                return Ok(send(RoomEvent::ListenOnly { room }));
+                return Ok(send(RoomEvent::ListenOnly { room, press: None }));
             }
             if data.len() > MAX_NOTE {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "That request is too large.".into(),
@@ -4579,7 +4856,7 @@ async fn handle_inner(
                     .and_then(|sig| signer_level(state, by, &room, "nudge", &sig))
                     .is_none()
             {
-                return Ok(send(RoomEvent::Error {
+                return Ok(send(RoomEvent::Error {press:None,
                     room: None,
                     request: None,
                     message:
@@ -4592,6 +4869,7 @@ async fn handle_inner(
                 .nudge(user_id, channel.then_some(room.as_str()))
             {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "You just sent a nudge. Wait a few seconds.".into(),
@@ -4624,6 +4902,7 @@ async fn handle_inner(
             let answer = crate::handoffs::key_came(state, conn, who.user_id, &room, key).await?;
             if let Err(message) = answer {
                 send(RoomEvent::Error {
+                    press: None,
                     room: Some(room),
                     request: Some("history_key".into()),
                     message: message.into(),
@@ -4648,6 +4927,7 @@ async fn handle_inner(
                 crate::handoffs::bundle(state, conn, &room, due, part, parts, &data).await?;
             if let Err(message) = answer {
                 send(RoomEvent::Error {
+                    press: None,
                     room: Some(room),
                     request: Some("history_bundle".into()),
                     message: message.into(),
@@ -4657,6 +4937,7 @@ async fn handle_inner(
         RoomRequest::HistoryBundleBad { room, due } => {
             if let Err(message) = crate::handoffs::bad(state, conn, &room, due).await? {
                 send(RoomEvent::Error {
+                    press: None,
                     room: Some(room),
                     request: Some("history_bundle_bad".into()),
                     message: message.into(),
@@ -4674,6 +4955,7 @@ async fn handle_inner(
             // with itself, numbered, or with a refusal for its room.
             let refuse = |room: String, message: &str| {
                 send(RoomEvent::Error {
+                    press: None,
                     room: Some(room),
                     request: Some("message".into()),
                     message: message.into(),
@@ -4686,7 +4968,7 @@ async fn handle_inner(
                 return Ok(refuse(room, "That message is too long."));
             }
             if state.rooms.lock().listens_only(&room, conn) {
-                return Ok(send(RoomEvent::ListenOnly { room }));
+                return Ok(send(RoomEvent::ListenOnly { room, press: None }));
             }
             if !state.throttle.message(user_id) {
                 return Ok(refuse(
@@ -4817,6 +5099,7 @@ async fn handle_inner(
         } => {
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Open the conversation first.".into(),
@@ -4824,6 +5107,7 @@ async fn handle_inner(
             }
             if !state.throttle.edit(user_id) {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Too many deletions. Wait a minute.".into(),
@@ -4863,6 +5147,7 @@ async fn handle_inner(
                 Some(owner) if by_admin || proves(&owner) => {}
                 Some(_) => {
                     return Ok(send(RoomEvent::Error {
+                        press: None,
                         room: None,
                         request: None,
                         message: "Only the sender or channel staff can delete that message.".into(),
@@ -4893,6 +5178,7 @@ async fn handle_inner(
             open: opens,
         } => {
             let err = |message: String| RoomEvent::Error {
+                press: None,
                 room: Some(room.clone()),
                 request: Some("move_channel".into()),
                 message,
@@ -5119,6 +5405,7 @@ async fn handle_inner(
         }
         RoomRequest::CloseChannel { room, request } => {
             let refused = || RoomEvent::Error {
+                press: None,
                 room: None,
                 request: Some("close_channel".into()),
                 message: "Only a current sole Owner can delete this channel. Review it again."
@@ -5144,6 +5431,7 @@ async fn handle_inner(
         RoomRequest::SetRetention { room, retention } => {
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Open the conversation first.".into(),
@@ -5151,6 +5439,7 @@ async fn handle_inner(
             }
             if !state.throttle.edit(user_id) {
                 return Ok(send(RoomEvent::Error {
+                    press: None,
                     room: None,
                     request: None,
                     message: "Too many history setting changes. Wait a minute.".into(),
@@ -5160,7 +5449,7 @@ async fn handle_inner(
             // before this change cannot put the old one back after it.
             let _writing = state.room_locks.lock(&room).await;
             if is_channel_room(db, &room).await? {
-                return Ok(send(RoomEvent::Error {
+                return Ok(send(RoomEvent::Error {press:None,
                     room: None,
                     request: None,
                     message: "A channel's history setting is part of its rules, set by its Owners and Admins.".into(),
@@ -5192,6 +5481,7 @@ async fn person_window(
     };
     let Some(retention) = retention else {
         send(RoomEvent::Error {
+            press: None,
             room: None,
             request: None,
             message: "Open the conversation first.".into(),
@@ -5200,6 +5490,7 @@ async fn person_window(
     };
     if !state.throttle.history(user_id) {
         send(RoomEvent::Error {
+            press: None,
             room: None,
             request: None,
             message: "Too many history requests. Wait a minute.".into(),
@@ -5254,6 +5545,7 @@ async fn kept_out_since(
     let account = state.rooms.lock().account(conn);
     if db.joins_locked(&room).await? && !continuing(state, conn, user_id, &room).await? {
         return Ok(Some(RoomEvent::Error {
+            press: None,
             room: Some(room),
             request: Some("open".into()),
             message: "New joins are locked for this channel.".into(),
@@ -6148,6 +6440,21 @@ fn channel_changed(state: &AppState, room: &str, channel: ChannelState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_numbers_never_wrap_on_a_live_connection() {
+        let mut rooms = Rooms {
+            next_stream: ECHO_STREAM - 2,
+            ..Default::default()
+        };
+        let (tx, mut rx) = crate::hub::out_queue(1024, &crate::hub::SendBudget::new(4096));
+        let id = rooms.connect(Sink::Device(tx), "kim@example.org".into(), 1, None);
+        assert_eq!(rooms.new_stream(), Some(ECHO_STREAM - 1));
+        assert_eq!(rooms.new_stream(), None);
+        assert!(matches!(rx.try_next(), Some(Outbound::Close)));
+        rooms.disconnect(id);
+        assert_eq!(rooms.new_stream(), Some(1));
+    }
 
     #[tokio::test]
     async fn room_locks_are_per_room_and_dropped_when_unused() {

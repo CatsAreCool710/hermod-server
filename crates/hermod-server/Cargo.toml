@@ -99,6 +99,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "web
 hdrhistogram = { version = "7", default-features = false, optional = true }
 
 [dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
 hermod-e2ee = { path = "../../protocol/crates/hermod-e2ee" }
 reqwest = { version = "0.13.5", default-features = false, features = ["form"] }
 tempfile = "3.27.0"

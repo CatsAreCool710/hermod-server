@@ -278,6 +278,8 @@ impl Drop for OutRx {
 
 #[derive(Default)]
 struct Echo {
+    input: crate::uplink::Input,
+    next: u32,
     /// The turn being recorded: its stream and when it started.
     talk: Option<(u32, Instant)>,
     /// Frames of the current turn, as received, and when.
@@ -359,7 +361,6 @@ struct Waiting {
 #[derive(Default)]
 pub struct Hub {
     next_conn: ConnId,
-    next_stream: u32,
     users: HashMap<ConnId, User>,
     /// Name key to the account's connections.
     names: HashMap<String, BTreeSet<ConnId>>,
@@ -772,25 +773,76 @@ impl Hub {
 
     // --- echo -----------------------------------------------------------
 
-    pub fn echo_start(&mut self, conn: ConnId) {
+    pub fn echo_start(&mut self, conn: ConnId, press: u32) {
         let Some(user) = self.users.get_mut(&conn) else {
             return;
         };
-        let stream = match user.echo.talk {
-            // Repeat the grant so a confused client recovers.
-            Some((stream, _)) => stream,
-            None => {
-                self.next_stream = self.next_stream.wrapping_add(1) | ECHO_STREAM;
-                let echo = &mut user.echo;
-                // Talking again cuts off the playback of the last turn.
-                echo.cancel_playback();
-                echo.recording.clear();
-                echo.recorded = 0;
-                echo.talk = Some((self.next_stream, Instant::now()));
-                self.next_stream
-            }
-        };
-        self.send(conn, &ServerMessage::EchoGranted { stream });
+        let echo = &mut user.echo;
+        if echo.input.press == press {
+            return;
+        }
+        // Reserve a separate playback number too. Neither can wrap.
+        if echo.next >= ECHO_STREAM - 2 {
+            let _ = user.tx.send(Outbound::Close);
+            return;
+        }
+        echo.next += 2;
+        let stream = ECHO_STREAM | (echo.next - 1);
+        echo.cancel_playback();
+        echo.recording.clear();
+        echo.recorded = 0;
+        echo.input = crate::uplink::Input::new(press);
+        echo.talk = Some((stream, Instant::now()));
+        self.send(conn, &ServerMessage::EchoGranted { stream, press });
+    }
+    pub fn echo_cancel(&mut self, conn: ConnId, press: u32) {
+        if let Some(user) = self.users.get_mut(&conn)
+            && user.echo.input.press == press
+        {
+            user.echo.input = Default::default();
+            user.echo.talk = None;
+            user.echo.recording.clear();
+            user.echo.recorded = 0;
+        }
+    }
+    pub fn echo_release(
+        &mut self,
+        state: &crate::AppState,
+        conn: ConnId,
+        stream: u32,
+        tail: hermod_proto::voice::TalkTail,
+        quic: bool,
+    ) -> Option<EchoPlayback> {
+        let echo = &mut self.users.get_mut(&conn)?.echo;
+        if echo.talk?.0 != stream {
+            return None;
+        }
+        if tail == hermod_proto::voice::TalkTail::Cut {
+            let press = echo.input.press;
+            self.echo_cancel(conn, press);
+            return None;
+        }
+        let hub = Arc::downgrade(&state.hub);
+        if echo
+            .input
+            .release(tail, crate::uplink::Route::Device { quic }, move || {
+                if let Some(hub) = hub.upgrade()
+                    && let Some(playback) = hub.lock().expire_echo(conn, stream)
+                {
+                    crate::spawn_echo(playback);
+                }
+            })
+        {
+            return self.echo_end(conn, None);
+        }
+        None
+    }
+    fn expire_echo(&mut self, conn: ConnId, stream: u32) -> Option<EchoPlayback> {
+        let echo = &self.users.get(&conn)?.echo;
+        if echo.talk?.0 != stream || !echo.input.expired() {
+            return None;
+        }
+        self.echo_end(conn, None)
     }
 
     /// Ends a turn to Echo. With a `reason`, the server ended it, and says
@@ -798,6 +850,7 @@ impl Hub {
     pub fn echo_end(&mut self, conn: ConnId, reason: Option<&str>) -> Option<EchoPlayback> {
         let user = self.users.get_mut(&conn)?;
         let (stream, _) = user.echo.talk.take()?;
+        user.echo.input = Default::default();
         if let Some(reason) = reason {
             let msg = ServerMessage::EchoEnded {
                 stream,
@@ -813,25 +866,26 @@ impl Hub {
         let cancel = Arc::new(AtomicBool::new(false));
         user.echo.playback_cancel = Some(cancel.clone());
         let tx = user.tx.clone();
-        self.next_stream = self.next_stream.wrapping_add(1) | ECHO_STREAM;
         Some(EchoPlayback {
             tx,
-            stream: self.next_stream,
+            stream: ECHO_STREAM | user.echo.next,
             frames,
             cancel,
         })
     }
 
-    /// An audio frame, taken for Echo if a turn to Echo is on. False if
-    /// it is not Echo's.
-    pub fn audio(&mut self, conn: ConnId, bytes: &[u8]) -> bool {
-        let Some(user) = self.users.get_mut(&conn) else {
-            return false;
-        };
-        if user.echo.talk.is_none() {
-            return false;
+    pub fn audio(&mut self, conn: ConnId, up: AudioUp, allowed: bool) -> Option<EchoPlayback> {
+        let user = self.users.get_mut(&conn)?;
+        if user.echo.talk?.0 != up.stream {
+            return None;
         }
-        if let Ok(up) = AudioUp::decode(bytes)
+        if user.echo.input.expired() {
+            return self.expire_echo(conn, up.stream);
+        }
+        if !user.echo.input.accepts(up.seq) {
+            return None;
+        }
+        if allowed
             && user.echo.recording.len() < ECHO_MAX_FRAMES
             && user.echo.recorded + up.payload.len() <= ECHO_MAX_BYTES
         {
@@ -840,7 +894,11 @@ impl Hub {
                 .recording
                 .push((up.seq, up.payload, Instant::now()));
         }
-        true
+        if user.echo.input.processed(up.seq) {
+            self.echo_end(conn, None)
+        } else {
+            None
+        }
     }
 
     /// Ends every turn to Echo that has run past `max_talk`, and forgets

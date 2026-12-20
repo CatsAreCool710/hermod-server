@@ -659,6 +659,7 @@ async fn a_revoked_turn_drops_audio_while_the_listener_rule_is_published() -> an
             rooms
                 .talk_start(
                     conn,
+                    1,
                     &name,
                     &permit,
                     vec![],
@@ -669,10 +670,10 @@ async fn a_revoked_turn_drops_audio_while_the_listener_rule_is_published() -> an
                 )
                 .is_some()
         );
-        assert!(matches!(
-            events(&mut rx).as_slice(),
-            [RoomEvent::TalkGranted { .. }]
-        ));
+        let granted = events(&mut rx);
+        let [RoomEvent::TalkGranted { stream, .. }] = granted.as_slice() else {
+            panic!("no grant")
+        };
         // Force both potential observers into the gap between the
         // writer's revocation and applying the new live settings.
         let guard = rooms.publishing_rules(&name);
@@ -680,7 +681,16 @@ async fn a_revoked_turn_drops_audio_while_the_listener_rule_is_published() -> an
         assert!(permit.send(|| ()).is_none());
         assert!(!permit.recordable(crate::history::now()));
         rooms.expire_talks(std::time::Duration::from_secs(3600));
-        rooms.audio(conn, &[], std::time::Instant::now());
+        rooms.audio(
+            conn,
+            hermod_proto::AudioUp {
+                stream: *stream,
+                seq: 0,
+                payload: vec![7],
+            },
+            std::time::Instant::now(),
+            true,
+        );
         assert!(events(&mut rx).is_empty());
         if publish {
             rooms.set_listeners(&name, vec![listener_mark(&place.account.address)]);

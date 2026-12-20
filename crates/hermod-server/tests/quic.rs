@@ -198,21 +198,27 @@ async fn talking_to_echo_over_quic() {
         .unwrap();
     assert!(matches!(next().await, ServerMessage::Welcome { .. }));
 
-    out.send(text_frame(&ClientMessage::EchoStart))
+    out.send(text_frame(&ClientMessage::EchoStart { press: 1 }))
         .await
         .unwrap();
-    let ServerMessage::EchoGranted { .. } = next().await else {
+    let ServerMessage::EchoGranted { stream, press: 1 } = next().await else {
         panic!("no floor")
     };
     for seq in 0..3 {
         let frame = AudioUp {
+            stream,
             seq,
             payload: vec![7; 20],
         };
         conn.send_datagram(frame.encode().into()).unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    out.send(text_frame(&ClientMessage::EchoEnd)).await.unwrap();
+    out.send(text_frame(&ClientMessage::EchoEnd {
+        stream,
+        tail: hermod_proto::voice::TalkTail::FinalSeq(2),
+    }))
+    .await
+    .unwrap();
     let ServerMessage::EchoStarted { stream } = next().await else {
         panic!("no playback")
     };
@@ -231,6 +237,98 @@ async fn talking_to_echo_over_quic() {
             }
         );
     }
+
+    assert!(matches!(next().await,ServerMessage::EchoEnded{stream:id,reason:None} if id==stream));
+    use hermod_proto::voice::TalkTail;
+    out.send(text_frame(&ClientMessage::EchoStart { press: 2 }))
+        .await
+        .unwrap();
+    let ServerMessage::EchoGranted {
+        stream: old,
+        press: 2,
+    } = next().await
+    else {
+        panic!("no second grant")
+    };
+    out.send(text_frame(&ClientMessage::EchoEnd {
+        stream: old,
+        tail: TalkTail::FinalSeq(0),
+    }))
+    .await
+    .unwrap();
+    out.send(text_frame(&ClientMessage::EchoStart { press: 3 }))
+        .await
+        .unwrap();
+    let ServerMessage::EchoGranted {
+        stream: current,
+        press: 3,
+    } = next().await
+    else {
+        panic!("no replacement grant")
+    };
+    assert_ne!(current, old);
+    out.send(text_frame(&ClientMessage::EchoCancel { press: 2 }))
+        .await
+        .unwrap();
+    out.send(text_frame(&ClientMessage::EchoEnd {
+        stream: old,
+        tail: TalkTail::Cut,
+    }))
+    .await
+    .unwrap();
+    conn.send_datagram(
+        AudioUp {
+            stream: old,
+            seq: 0,
+            payload: vec![3; 20],
+        }
+        .encode()
+        .into(),
+    )
+    .unwrap();
+
+    // The largest legal upstream packet fits the reliable fallback.
+    let payload = vec![9; hermod_proto::MAX_AUDIO_PAYLOAD];
+    let mut frame = vec![hermod_proto::FRAME_BINARY];
+    frame.extend(
+        AudioUp {
+            stream: current,
+            seq: 0,
+            payload: payload.clone(),
+        }
+        .encode(),
+    );
+    out.send(Bytes::from(frame)).await.unwrap();
+    out.send(text_frame(&ClientMessage::EchoEnd {
+        stream: current,
+        tail: TalkTail::FinalSeq(0),
+    }))
+    .await
+    .unwrap();
+    let ServerMessage::EchoStarted { stream: playback } = next().await else {
+        panic!("no second playback")
+    };
+    assert_ne!(current, playback);
+    let packet = tokio::time::timeout(WAIT, async {
+        tokio::select! {
+            packet=conn.read_datagram()=>packet.unwrap(),
+            packet=inc.next()=>{
+                let frame=packet.unwrap().unwrap();
+                assert_eq!(frame[0],hermod_proto::FRAME_BINARY);
+                Bytes::copy_from_slice(&frame[1..])
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        AudioDown::decode(&packet).unwrap(),
+        AudioDown {
+            stream: playback,
+            seq: 0,
+            payload
+        }
+    );
 
     // Another certificate is refused.
     let mut wrong = pin;

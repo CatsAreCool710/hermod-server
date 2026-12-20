@@ -103,6 +103,7 @@ pub struct Recording {
     started: Instant,
     /// How long the turn lasted, set when it ends.
     millis: u32,
+    ended: Option<Duration>,
     frames: Vec<Vec<u8>>,
     bytes: usize,
 }
@@ -124,6 +125,7 @@ impl Recording {
             at: now(),
             started: Instant::now(),
             millis: 0,
+            ended: None,
             frames: Vec::new(),
             bytes: 0,
         }
@@ -140,11 +142,13 @@ impl Recording {
 
     /// Notes the turn ended now.
     pub fn finish(&mut self) {
-        self.millis = self.started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        let duration = self.ended.get_or_insert_with(|| self.started.elapsed());
+        self.millis = duration.as_millis().min(u32::MAX as u128) as u32;
     }
 
     pub fn worth_keeping(&self) -> bool {
-        !self.frames.is_empty() && self.started.elapsed() >= SHORTEST_TURN
+        !self.frames.is_empty()
+            && self.ended.unwrap_or_else(|| self.started.elapsed()) >= SHORTEST_TURN
     }
 }
 
@@ -502,6 +506,18 @@ pub async fn store_announcement(db: &crate::Db, text: &str, keep_days: u32) -> a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_for_the_final_packet_never_lengthens_a_recording() {
+        let mut r = Recording::new("r", 1, None, Vec::new(), 0);
+        r.finish();
+        let duration = r.millis;
+        r.started -= SHORTEST_TURN;
+        r.add(&[1; 20]);
+        r.finish();
+        assert_eq!(r.millis, duration);
+        assert!(!r.worth_keeping());
+    }
 
     /// Every part of the answer for a full recording, as sent.
     fn answers(r: &Recording) -> Vec<usize> {

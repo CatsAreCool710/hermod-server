@@ -372,6 +372,7 @@ async fn no_due_is_carried_during_a_talk() -> anyhow::Result<()> {
         .unwrap();
     let talking = state.rooms.lock().talk_start(
         kim,
+        1,
         r,
         &permit,
         Vec::new(),

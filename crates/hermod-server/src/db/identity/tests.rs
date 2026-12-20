@@ -28,6 +28,7 @@ pub(in crate::db) async fn prepare<'a>(
         key_device: Some(DEVICE),
         may_admin: false,
         first_party: true,
+        quic: false,
     };
     let mode = if previous.is_some() {
         Mode::Linked
