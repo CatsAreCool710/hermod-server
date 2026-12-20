@@ -2658,10 +2658,20 @@ impl Db {
         let Some((Some(_), Some(mut state))) = self.channel_by_room(&room).await? else {
             return Ok(vec![]);
         };
-        state.policy = None;
         state.inheritance = None;
         if state.public_start(&room, domain).is_none() {
-            return Ok(vec![]);
+            // A channel opened to other servers retains its original
+            // local creation. The current signed rules must authorize
+            // the federated room, even after its redirect expires.
+            let local = hermod_proto::channel_room_id(name, domain, Reach::Local);
+            let opened = reach == Reach::Federated
+                && state
+                    .public_start(&local, domain)
+                    .and_then(|start| state.rules_for(&room, Some(&start.pin)))
+                    .is_some_and(|policy| !policy.private && policy.local_to.is_none());
+            if !opened {
+                return Ok(vec![]);
+            }
         }
         Ok(state.rosters)
     }

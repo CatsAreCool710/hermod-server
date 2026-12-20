@@ -8395,12 +8395,22 @@ async fn a_channel_on_one_server_only_is_not_there_for_another_server() {
     assert!(refused(&mut kim).await.contains("already"));
 
     // Now Sam's server finds it, lists it, and Sam gets in.
-    let RoomEvent::Channel { name, local, .. } =
-        found(&mut sam, &channel_at("den", ORG), None).await
+    let RoomEvent::Channel {
+        name,
+        local,
+        rosters,
+        ..
+    } = found(&mut sam, &channel_at("den", ORG), None).await
     else {
         unreachable!()
     };
     assert_eq!((name, local), (Some(channel_at("Den", ORG)), false));
+    let lookup = hermod_proto::moderation::ChannelState {
+        rosters,
+        ..Default::default()
+    };
+    assert!(lookup.public_start(&room, ORG).is_some());
+    assert!(lookup.public_start(&new_room, ORG).is_none());
     assert_eq!(let_in(&mut sam, &open_den, Some(ORG)).await, Ok(()));
     // A link to the room it left opens nothing for an account of
     // another server.

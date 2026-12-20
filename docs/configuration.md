@@ -436,6 +436,9 @@ A public lookup returns the Owner-signed starting staff list and its
 signed successors. A client joining by name waits if the server cannot
 supply a verifiable chain. Listing an invite-only channel publishes
 neither these records nor a ticket. This applies across servers too.
+A channel opened to other servers keeps its original local creation.
+The host verifies that the signed policy is for the new public room
+before returning that chain. The client checks the same policy on open.
 
 Who may create channels, how many and how big, and which channels everyone
 joins. "Staff" here are the server's Moderators, Admins and Owners; see
