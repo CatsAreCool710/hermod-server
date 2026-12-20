@@ -2646,6 +2646,26 @@ impl Db {
         )
     }
 
+    /// Return only a public channel's signed roster chain. Never send
+    /// policies, private authority or a partial start on a name lookup.
+    pub(crate) async fn public_rosters(
+        &self,
+        name: &str,
+        domain: &str,
+        reach: hermod_proto::Reach,
+    ) -> anyhow::Result<Vec<hermod_proto::moderation::SignedRoster>> {
+        let room = hermod_proto::channel_room_id(name, domain, reach);
+        let Some((Some(_), Some(mut state))) = self.channel_by_room(&room).await? else {
+            return Ok(vec![]);
+        };
+        state.policy = None;
+        state.inheritance = None;
+        if state.public_start(&room, domain).is_none() {
+            return Ok(vec![]);
+        }
+        Ok(state.rosters)
+    }
+
     /// The channel whose room is `room`, if any: its name (none for an
     /// invite-only channel) and moderation.
     pub async fn channel_by_room(

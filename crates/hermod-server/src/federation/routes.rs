@@ -361,10 +361,19 @@ async fn channel(State(state): State<AppState>, signed: Signed) -> Result<Respon
             name = None;
         }
     }
+    let rosters = match &name {
+        Some(n) if !invite_only => state
+            .db
+            .public_rosters(n, &state.config.domain, hermod_proto::Reach::Federated)
+            .await
+            .map_err(failed)?,
+        _ => vec![],
+    };
     signed
         .lookup(
             federation,
             ChannelAnswer {
+                rosters,
                 invite_only: invite_only && name.is_some(),
                 name,
             },

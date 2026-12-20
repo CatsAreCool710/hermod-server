@@ -53,7 +53,8 @@ type Waiting = Vec<(String, Option<u64>, oneshot::Sender<Asked>)>;
 /// A channel found, or not, on another server: when it was asked, and
 /// its name as spelled there, with whether it is an invite-only channel
 /// on that server's public list.
-type Found = (i64, Option<(String, bool)>);
+pub(crate) type ChannelLookup = (String, bool, Vec<hermod_proto::moderation::SignedRoster>);
+type Found = (i64, Option<ChannelLookup>);
 
 /// The most channels found lately that are remembered: what this
 /// server's own accounts asked about in the last [`LOOKUP_FRESH`]
@@ -451,8 +452,8 @@ impl Federation {
         Ok(self
             .lookup_channel(name, domain)
             .await?
-            .filter(|(_, invite_only)| !invite_only)
-            .map(|(name, _)| name))
+            .filter(|(_, invite_only, _)| !invite_only)
+            .map(|(name, _, _)| name))
     }
 
     /// The public list of `domain`, as it gives it to this server: the
@@ -541,7 +542,7 @@ impl Federation {
         &self,
         name: &str,
         domain: &str,
-    ) -> Result<Option<(String, bool)>, LookupProblem> {
+    ) -> Result<Option<ChannelLookup>, LookupProblem> {
         if !self.allows(domain) {
             return Err(LookupProblem::NotFederating);
         }
@@ -571,7 +572,12 @@ impl Federation {
             tracing::warn!(peer = domain, "an answer about another channel than asked");
             return Err(LookupProblem::Unreachable);
         }
-        let found = answer.name.map(|name| (name, answer.invite_only));
+        if (answer.invite_only || answer.name.is_none()) && !answer.rosters.is_empty() {
+            return Err(LookupProblem::Unreachable);
+        }
+        let found = answer
+            .name
+            .map(|name| (name, answer.invite_only, answer.rosters));
         self.lookups.channels.insert(key, (now(), found.clone()));
         Ok(found)
     }

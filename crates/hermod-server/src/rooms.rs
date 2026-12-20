@@ -2676,18 +2676,20 @@ async fn handle_inner(
                             federation.lookup_channel(&name, &domain).await
                         }
                     };
-                    let (name, invite_only, problem) = match found {
-                        Ok(Some((name, invite_only))) => (
+                    let (name, invite_only, rosters, problem) = match found {
+                        Ok(Some((name, invite_only, rosters))) => (
                             Some(hermod_proto::channel_address(&name, &domain)),
                             invite_only,
+                            rosters,
                             None,
                         ),
-                        Ok(None) => (None, false, None),
-                        Err(problem) => (None, false, Some(problem)),
+                        Ok(None) => (None, false, vec![], None),
+                        Err(problem) => (None, false, vec![], Some(problem)),
                     };
                     state.rooms.lock().send(
                         conn,
                         &RoomEvent::Channel {
+                            rosters,
                             query,
                             name,
                             created: false,
@@ -2716,7 +2718,15 @@ async fn handle_inner(
                         _ => (None, false, false),
                     },
                 };
+            let rosters = match &name {
+                Some(n) if !invite_only => {
+                    db.public_rosters(n, &state.config.domain, crate::db::reach_of(local))
+                        .await?
+                }
+                _ => vec![],
+            };
             send(RoomEvent::Channel {
+                rosters,
                 query,
                 name,
                 created: false,
@@ -3065,6 +3075,7 @@ async fn handle_inner(
                         shut_to_other_servers(state, &room).await?;
                     }
                     send(RoomEvent::Channel {
+                        rosters: vec![],
                         query,
                         name: Some(made.name),
                         created: true,
@@ -3079,6 +3090,7 @@ async fn handle_inner(
                 Ok(None) => {
                     let listed = db.listed_room(&name, &state.config.domain).await?;
                     send(RoomEvent::Channel {
+                        rosters: vec![],
                         query,
                         invite_only: listed.is_some(),
                         name: listed.map(|(_, name)| name),

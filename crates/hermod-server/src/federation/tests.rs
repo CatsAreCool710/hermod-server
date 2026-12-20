@@ -1384,6 +1384,14 @@ async fn public_channels_are_found_on_another_server() {
         fed.find_channel("book club", NET).await,
         Ok(Some("Book Club".into()))
     );
+    let (_, private, rosters) = fed.lookup_channel("book club", NET).await.unwrap().unwrap();
+    assert!(!private);
+    let id = hermod_proto::channel_room_id("Book Club", NET, hermod_proto::Reach::Federated);
+    let start = hermod_proto::moderation::ChannelState {
+        rosters,
+        ..Default::default()
+    };
+    assert!(start.public_start(&id, NET).is_some());
     assert_eq!(fed.find_channel("Nothing", NET).await, Ok(None));
     // Used again for a while, like an account.
     net.db

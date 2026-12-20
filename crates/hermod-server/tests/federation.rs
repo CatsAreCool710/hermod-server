@@ -878,6 +878,7 @@ async fn people_look_each_other_up_across_servers() {
     assert_eq!(
         sam.event().await,
         RoomEvent::Channel {
+            rosters: public::staff("Book Club", NET, hermod_proto::Reach::Federated).rosters,
             local: false,
             query: channel_at("book club", NET),
             name: Some(channel_at("Book Club", NET)),
@@ -942,6 +943,7 @@ async fn people_look_each_other_up_across_servers() {
     assert_eq!(
         sam.event().await,
         RoomEvent::Channel {
+            rosters: vec![],
             local: false,
             query: channel_at("Nothing", COM),
             name: None,
@@ -7812,6 +7814,7 @@ async fn the_public_list_and_requests_to_join_cross_servers() {
         assert_eq!(
             sam.event().await,
             RoomEvent::Channel {
+                rosters: vec![],
                 local: false,
                 query: channel_at(name, ORG),
                 name: found.map(|n| channel_at(n, ORG)),

@@ -2318,14 +2318,15 @@ async fn names_are_the_same_however_they_are_written() {
     }
 
     // A channel is one channel under every spelling of its name.
+    let first = ChannelAdmin::local(&server.db)
+        .await
+        .first(&channel_room("Caf\u{e9}  Lounge"));
     send_room(
         &mut kim.ws,
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Caf\u{e9}  Lounge".into(),
-            roster: ChannelAdmin::local(&server.db)
-                .await
-                .first(&channel_room("Caf\u{e9}  Lounge")),
+            roster: first.clone(),
             rules: None,
         },
     )
@@ -2352,6 +2353,7 @@ async fn names_are_the_same_however_they_are_written() {
         assert_eq!(
             recv_room(&mut kim.ws).await,
             RoomEvent::Channel {
+                rosters: vec![first.clone()],
                 local: true,
                 query: spelling.into(),
                 name: Some(name.clone()),
@@ -4026,7 +4028,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
         RoomRequest::ChannelCreate {
             federated: false,
             name: "Hiking".into(),
-            roster,
+            roster: roster.clone(),
             rules: None,
         },
     )
@@ -4034,6 +4036,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     assert_eq!(
         recv_room(&mut kim.ws).await,
         RoomEvent::Channel {
+            rosters: vec![],
             local: true,
             query: "Hiking".into(),
             name: Some("Hiking".into()),
@@ -4057,6 +4060,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     assert_eq!(
         recv_room(&mut sam.ws).await,
         RoomEvent::Channel {
+            rosters: vec![],
             local: false,
             query: "hiking".into(),
             name: None,
@@ -4076,6 +4080,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     assert_eq!(
         recv_room(&mut sam.ws).await,
         RoomEvent::Channel {
+            rosters: vec![roster],
             local: true,
             query: "HIKING".into(),
             name: Some("Hiking".into()),
@@ -9238,6 +9243,7 @@ async fn channels_and_people_are_told_apart_by_how_they_are_written() {
     assert_eq!(
         recv_room(&mut kim).await,
         RoomEvent::Channel {
+            rosters: vec![],
             local: true,
             query: "&Hiking".into(),
             name: Some("Hiking".into()),
@@ -9262,6 +9268,7 @@ async fn channels_and_people_are_told_apart_by_how_they_are_written() {
             assert_eq!(
                 recv_room(&mut kim).await,
                 RoomEvent::Channel {
+                    rosters: vec![],
                     local: false,
                     query: typed.into(),
                     name: None,
@@ -9314,6 +9321,7 @@ async fn channels_and_people_are_told_apart_by_how_they_are_written() {
         assert_eq!(
             recv_room(&mut kim).await,
             RoomEvent::Channel {
+                rosters: vec![signer.first(&channel_room("Hiking"))],
                 local: true,
                 query: typed.into(),
                 name: Some("Hiking".into()),
@@ -10982,6 +10990,7 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
     assert_eq!(
         answer(&mut ana).await,
         RoomEvent::Channel {
+            rosters: vec![],
             local: true,
             query: "GENERAL".into(),
             name: Some("General".into()),
@@ -11015,6 +11024,7 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
     assert_eq!(
         answer(&mut ana).await,
         RoomEvent::Channel {
+            rosters: vec![],
             local: false,
             query: "general".into(),
             name: Some("General".into()),
@@ -11103,6 +11113,7 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
     assert_eq!(
         answer(&mut ana).await,
         RoomEvent::Channel {
+            rosters: vec![],
             local: false,
             query: "General".into(),
             name: None,
