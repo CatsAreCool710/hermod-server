@@ -309,7 +309,7 @@ impl Following {
             let rooms = state.rooms.lock();
             for conn in conns {
                 if stream.receipt.ended.is_none() || stream.receipt.listeners.contains(conn) {
-                    rooms.send_audio(*conn, &frame);
+                    rooms.send_audio(*conn, stream.own, &frame);
                 }
             }
         }
@@ -1008,11 +1008,18 @@ pub(crate) async fn route(
             Some(request)
         }
         RoomRequest::TalkCancel { press } => {
-            if federation.is_some_and(|f| f.follow.state.lock().cancel(conn, press)) {
-                None
-            } else {
-                Some(request)
+            if let Some(f) = federation {
+                let mut following = f.follow.state.lock();
+                if let Some(talk) = following.talking.get(&conn)
+                    && talk.input.press == press
+                {
+                    state.rooms.lock().discard_grant(conn, talk.stream);
+                }
+                if following.cancel(conn, press) {
+                    return None;
+                }
             }
+            Some(request)
         }
         request => {
             let Some(federation) = federation else {
@@ -1749,7 +1756,7 @@ impl Federation {
             );
             let rooms = state.rooms.lock();
             for other in talk.audience.iter().filter(|c| **c != conn) {
-                rooms.send_audio(*other, &frame);
+                rooms.send_audio(*other, up.stream, &frame);
             }
             talk.local_packets.record(up.seq);
         }

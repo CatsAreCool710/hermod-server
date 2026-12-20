@@ -252,7 +252,7 @@ fn link_events(to: Vec<u64>, event: &RoomEvent) -> String {
 }
 
 /// A room event as sent: in a `ServerMessage::Room`.
-fn wrap(event: &RoomEvent) -> String {
+pub(crate) fn wrap(event: &RoomEvent) -> String {
     ServerMessage::Room {
         event: event.clone(),
     }
@@ -412,9 +412,9 @@ impl Rooms {
     }
 
     /// Sends an audio frame to one device's connection.
-    pub fn send_audio(&self, conn: RoomConnId, frame: &bytes::Bytes) {
+    pub fn send_audio(&self, conn: RoomConnId, stream: u32, frame: &bytes::Bytes) {
         if let Some(Sink::Device(tx)) = self.conns.get(&conn).map(|c| &c.tx) {
-            let _ = tx.send(Outbound::Binary(frame.clone()));
+            tx.live(stream, frame.clone());
         }
     }
 
@@ -544,7 +544,7 @@ impl Rooms {
             return false;
         };
         match &c.tx {
-            Sink::Device(tx) => tx.send(Outbound::Text(wrap(event))),
+            Sink::Device(tx) => tx.room(event, wrap(event)),
             Sink::Link { tx, conn, .. } => tx.send(Outbound::Text(link_events(vec![*conn], event))),
         }
         .is_ok()
@@ -575,7 +575,7 @@ impl Rooms {
             match self.conns.get(conn).map(|c| &c.tx) {
                 Some(Sink::Device(tx)) => {
                     let json = json.get_or_insert_with(|| wrap(event));
-                    let _ = tx.send(Outbound::Text(json.clone()));
+                    let _ = tx.room(event, json.clone());
                 }
                 // What a room keeps reaches a follower through its queue.
                 Some(Sink::Link { .. }) if queued => {}
@@ -1708,6 +1708,15 @@ impl Rooms {
         self.broadcast(&room, Some(conn), &event);
         if reason.is_some() {
             self.send(conn, &event);
+        } else if matches!(tail, hermod_proto::voice::TalkTail::Cut) {
+            self.discard_grant(conn, stream);
+        }
+    }
+
+    /// A canceled press has no reply, even if its grant was queued.
+    pub(crate) fn discard_grant(&self, conn: RoomConnId, stream: u32) {
+        if let Some(Sink::Device(tx)) = self.conns.get(&conn).map(|c| &c.tx) {
+            tx.cut(stream);
         }
     }
 
@@ -1858,7 +1867,7 @@ impl Rooms {
         {
             match self.conns.get(target).map(|c| &c.tx) {
                 Some(Sink::Device(tx)) => {
-                    let _ = tx.send(Outbound::Binary(frame.clone()));
+                    tx.live(stream, frame.clone());
                 }
                 Some(Sink::Link { link, voice, .. })
                     if Some(*link) != from && !sent.contains(link) =>

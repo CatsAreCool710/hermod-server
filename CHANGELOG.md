@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Give live voice and floor replies priority over queued messages and history. QUIC can keep relaying live audio while a history or message write waits for the listener.
+
 - Match voice packets, cancellations and ends to their exact turn. Release complete turns immediately and wait up to 30 ms for missing device datagrams. Upgrade servers and apps together between turns. The upstream audio header and floor messages changed.
 
 - Add optional voice timing measurements for floor checks, database waits and frame delivery, including a history transfer and a held writer.

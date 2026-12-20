@@ -110,7 +110,25 @@ transport counters describe the connection to a device.
   successful permit checks including LoadGroup through commit.
 - Forward includes input queueing and lock wait. OutputQueue ends at
   the writer. The transport measurement ends at handoff to the socket
-  library, before receipt by the listener.
+  library, before receipt by the listener. `StaleAudio` counts expired
+  frames and older live frames evicted to make space. `OverBudget`
+  includes new frames that will not fit the byte budgets.
+
+The device writer gives a waiting room message or history reply a turn
+after at most eight later floor events or live packets. All other
+reliable events keep their order. On QUIC, datagrams can also pass a
+history or ordinary message write until it finishes or times out. The
+writer never splits a stream frame. A packet that needs stream fallback
+keeps its place ahead of later live packets. WebSocket uses the same
+queue and finishes each write before starting another.
+
+A forced stop removes unsent audio for that stream. If the grant was
+still queued, the device gets a refusal for its press and the original
+stop event for the stream. A canceled press needs no floor reply.
+
+The blocked-write tests in `quic.rs` use a one-byte stream and a
+controlled datagram handoff. The queue tests in `hub/queue.rs` check
+ordering, cuts, fairness, expiry and byte accounting.
 
 A second fixture uses a file database and a single history request. It
 also holds a writer for about 10 ms after a permit reaches SQLite. Each

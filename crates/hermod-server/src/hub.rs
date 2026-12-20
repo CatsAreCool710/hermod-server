@@ -3,7 +3,9 @@
 //! same connections are kept in [`crate::rooms`]. Every method runs under
 //! one lock and never awaits.
 
-use crate::voice_timing::{Stage, Start};
+mod queue;
+use queue::QueueState;
+pub use queue::{OutRx, OutTx, out_queue};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -15,7 +17,6 @@ use hermod_proto::{AudioUp, ECHO_STREAM, FRAME_MS, ServerMessage, ServerRole, us
 /// to test a microphone, without keeping minutes of audio in memory.
 pub const ECHO_SECONDS: u64 = 60;
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub type ConnId = u64;
@@ -132,148 +133,6 @@ struct Queued {
     /// connection is closing, and its writer stops at once.
     closed: CancellationToken,
     global: Arc<SendBudget>,
-}
-
-struct QueueState {
-    bytes: usize,
-}
-
-impl Queued {
-    /// Gives this queue's bytes back to the server's budget and closes it.
-    fn release(&self, state: &mut QueueState) {
-        if !self.closed.is_cancelled() {
-            self.global.total.fetch_sub(state.bytes, Ordering::SeqCst);
-            state.bytes = 0;
-            self.closed.cancel();
-        }
-    }
-}
-
-/// The sending end of a connection's outgoing queue. The queue is counted
-/// in bytes, not messages: a client that stops reading must not make the
-/// server hold on to everything sent its way (one vault is half a
-/// megabyte). Past the budget the connection is closed, and the client
-/// can come back and fetch what it missed.
-#[derive(Clone)]
-pub struct OutTx {
-    tx: mpsc::UnboundedSender<(Outbound, Start)>,
-    queued: Arc<Queued>,
-}
-
-/// The writer's end of a connection's outgoing queue.
-pub struct OutRx {
-    rx: mpsc::UnboundedReceiver<(Outbound, Start)>,
-    queued: Arc<Queued>,
-}
-
-/// A connection's outgoing queue, holding at most `budget` bytes, and
-/// counted in the server's `global` budget too.
-pub fn out_queue(budget: usize, global: &Arc<SendBudget>) -> (OutTx, OutRx) {
-    let (tx, rx) = mpsc::unbounded_channel();
-    let queued = Arc::new(Queued {
-        id: global.next_id.fetch_add(1, Ordering::SeqCst),
-        budget,
-        state: Mutex::new(QueueState { bytes: 0 }),
-        closed: CancellationToken::new(),
-        global: global.clone(),
-    });
-    global
-        .queues
-        .lock()
-        .insert(queued.id, Arc::downgrade(&queued));
-    (
-        OutTx {
-            tx,
-            queued: queued.clone(),
-        },
-        OutRx { rx, queued },
-    )
-}
-
-impl OutTx {
-    /// Queues a message without waiting. Err if the connection is closing,
-    /// or this message would take its queue over the budget, which closes
-    /// it.
-    #[allow(clippy::result_unit_err)]
-    pub fn send(&self, msg: Outbound) -> Result<(), ()> {
-        let q = &self.queued;
-        let cost = msg.cost();
-        if q.global.queued() + cost > q.global.limit {
-            q.global.shed(q, cost);
-        }
-        let mut state = q.state.lock();
-        if q.closed.is_cancelled() {
-            return Err(());
-        }
-        if state.bytes + cost > q.budget {
-            if matches!(msg, Outbound::Binary(_)) {
-                Stage::OverBudget.count();
-            }
-            q.release(&mut state);
-            return Err(());
-        }
-        state.bytes += cost;
-        q.global.total.fetch_add(cost, Ordering::SeqCst);
-        self.tx.send((msg, Start::now())).map_err(|_| {
-            state.bytes -= cost;
-            q.global.total.fetch_sub(cost, Ordering::SeqCst);
-        })
-    }
-}
-
-impl OutRx {
-    /// The next message queued, if there is one, without waiting.
-    #[cfg(test)]
-    pub(crate) fn try_next(&mut self) -> Option<Outbound> {
-        self.rx.try_recv().ok().map(|(msg, _)| msg)
-    }
-
-    /// The next message to write, or None once the connection should
-    /// close: every sender is gone, or the queue ran over its budget.
-    pub async fn recv(&mut self) -> Option<Outbound> {
-        if self.over_budget() {
-            return None;
-        }
-        let (msg, queued) = tokio::select! {
-            biased;
-            _ = self.queued.closed.cancelled() => return None,
-            msg = self.rx.recv() => msg?,
-        };
-        let q = &self.queued;
-        let mut state = q.state.lock();
-        if q.closed.is_cancelled() {
-            // Its bytes were given back with the rest when it closed.
-            return None;
-        }
-        state.bytes -= msg.cost();
-        q.global.total.fetch_sub(msg.cost(), Ordering::SeqCst);
-        drop(state);
-        if matches!(msg, Outbound::Binary(_)) {
-            queued.record(Stage::OutputQueue);
-        }
-        Some(msg)
-    }
-
-    /// Whether the queue ran over its budget, or the server's.
-    pub fn over_budget(&self) -> bool {
-        self.queued.closed.is_cancelled()
-    }
-
-    /// Finishes once the queue runs over its budget: a writer stuck on a
-    /// client that stopped reading waits on this as well, to stop at once.
-    pub async fn overflowed(&self) {
-        self.queued.closed.cancelled().await
-    }
-}
-
-impl Drop for OutRx {
-    fn drop(&mut self) {
-        let q = &self.queued;
-        // Whatever is still queued goes with the receiver, and nothing
-        // more may be queued.
-        q.release(&mut q.state.lock());
-        q.global.queues.lock().remove(&q.id);
-    }
 }
 
 #[derive(Default)]

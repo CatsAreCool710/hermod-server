@@ -33,6 +33,7 @@ pub(crate) enum Stage {
     DeviceExpired,
     #[cfg(feature = "voice-timing")]
     LinkExpired,
+    StaleAudio,
     StrayAudio,
     RateLimited,
     RejectedFrame,
@@ -146,6 +147,7 @@ mod enabled {
                     | Stage::OverBudget
                     | Stage::DeviceExpired
                     | Stage::LinkExpired
+                    | Stage::StaleAudio
                     | Stage::StrayAudio
             ) {
                 let _ = write!(out, " median={}us", h.value_at_quantile(0.5));

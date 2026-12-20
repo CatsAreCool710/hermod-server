@@ -378,6 +378,68 @@ async fn stopping_endpoint(endpoint: quinn::Endpoint) {
     let _ = tokio::time::timeout(crate::STOP_WAIT, endpoint.wait_idle()).await;
 }
 
+/// Keep one owner of the ordered stream. A blocked history or ordinary
+/// message write still gives Quinn a chance to send live datagrams.
+/// Poll the same write and its original deadline first every time.
+async fn write_to_device(
+    rx: &mut crate::hub::OutRx,
+    frames: &mut FramedWrite<impl tokio::io::AsyncWrite + Unpin, LengthDelimitedCodec>,
+    datagram: impl Fn(Bytes) -> bool,
+    write_timeout: Duration,
+) -> bool {
+    let closed = rx.closed();
+    while let Some((out, mut independent)) = rx.next_write().await {
+        let (packet, fallback) = match out {
+            Outbound::Text(text) => (frame(FRAME_TEXT, text.as_bytes()), None),
+            Outbound::Binary(ref audio) | Outbound::EchoLast(ref audio, _) => {
+                let handoff = Start::now();
+                if datagram(audio.clone()) {
+                    handoff.record(Stage::Datagram);
+                    if let Outbound::EchoLast(_, sent) = out {
+                        let _ = sent.send(tokio::time::Instant::now());
+                    }
+                    continue;
+                }
+                (frame(FRAME_BINARY, audio), Some(handoff))
+            }
+            Outbound::Close => return false,
+            Outbound::GoingAway => return true,
+        };
+        let write = tokio::time::timeout(write_timeout, frames.send(packet));
+        tokio::pin!(write);
+        loop {
+            tokio::select! {
+                biased;
+                _ = closed.cancelled() => return false,
+                sent = &mut write => {
+                    if !sent.is_ok_and(|result| result.is_ok()) {
+                        if fallback.is_some() {
+                            Stage::SendFailed.count();
+                        }
+                        return false;
+                    }
+                    if let Some(start) = fallback {
+                        start.record(Stage::StreamFallback);
+                    }
+                    break;
+                }
+                Some((order, audio)) = rx.datagram(), if independent => {
+                    let handoff = Start::now();
+                    if datagram(audio) {
+                        handoff.record(Stage::Datagram);
+                        rx.handed_off(order, handoff);
+                    } else {
+                        // Leave this frame and its successors for the
+                        // ordered path. Never interrupt a partial write.
+                        independent = false;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, slot: PreLoginSlot) {
     // A stopping server waits for this connection to close.
     let _serving = state.stop.connections.token();
@@ -416,63 +478,13 @@ async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, sl
     let write_timeout = state.config.write_timeout;
     let writer = async move {
         let mut frames = FramedWrite::new(send, codec());
-        // The server is stopping: the close says so.
-        let mut going_away = false;
-        while let Some(out) = rx.recv().await {
-            going_away = matches!(out, Outbound::GoingAway);
-            let write = async {
-                match out {
-                    Outbound::Text(text) => {
-                        // A client that stops reading fills the stream's window;
-                        // it is let go rather than waited on for ever.
-                        tokio::time::timeout(
-                            write_timeout,
-                            frames.send(frame(FRAME_TEXT, text.as_bytes())),
-                        )
-                        .await
-                        .is_ok_and(|r| r.is_ok())
-                    }
-                    Outbound::Binary(ref audio) | Outbound::EchoLast(ref audio, _) => {
-                        // Too large for a datagram, or the client takes none:
-                        // on the stream.
-                        let handoff = Start::now();
-                        match out_conn.send_datagram(audio.clone()) {
-                            Ok(()) => {
-                                handoff.record(Stage::Datagram);
-                                if let Outbound::EchoLast(_, sent) = out {
-                                    let _ = sent.send(tokio::time::Instant::now());
-                                }
-                                true
-                            }
-                            Err(_) => {
-                                let sent = tokio::time::timeout(
-                                    write_timeout,
-                                    frames.send(frame(FRAME_BINARY, audio)),
-                                )
-                                .await
-                                .is_ok_and(|r| r.is_ok());
-                                if sent {
-                                    handoff.record(Stage::StreamFallback);
-                                } else {
-                                    Stage::SendFailed.count();
-                                }
-                                sent
-                            }
-                        }
-                    }
-                    Outbound::Close | Outbound::GoingAway => false,
-                }
-            };
-            // A client stuck on a full window is let go at once if its
-            // queue runs over meanwhile.
-            let sent = tokio::select! {
-                sent = write => sent,
-                _ = rx.overflowed() => false,
-            };
-            if !sent {
-                break;
-            }
-        }
+        let going_away = write_to_device(
+            &mut rx,
+            &mut frames,
+            |audio| out_conn.send_datagram(audio).is_ok(),
+            write_timeout,
+        )
+        .await;
         if rx.over_budget() {
             tracing::info!("closing a QUIC connection that stopped reading");
             out_conn.close(1u32.into(), b"too slow");
@@ -526,6 +538,155 @@ async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, sl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_audio_passes_a_blocked_history_write() {
+        use crate::hub::SendBudget;
+        use tokio::io::AsyncReadExt;
+
+        let global = SendBudget::new(4096);
+        let (tx, mut rx) = out_queue(2048, &global);
+        let (send, mut peer) = tokio::io::duplex(1);
+        let mut frames = FramedWrite::new(send, codec());
+        let (sent, mut audio) = mpsc::unbounded_channel();
+        let writing = write_to_device(
+            &mut rx,
+            &mut frames,
+            |b| sent.send(b).is_ok(),
+            Duration::from_secs(5),
+        );
+        tokio::pin!(writing);
+        let history = hermod_proto::RoomEvent::History {
+            room: "Lobby".into(),
+            messages: Vec::new(),
+            more: false,
+        };
+        tx.room(&history, "history".into()).unwrap();
+        assert!(futures_util::poll!(&mut writing).is_pending());
+        // One byte of the length prefix filled the stream. No further
+        // reliable bytes can pass until the reader makes space.
+        assert_eq!(peer.read_u8().await.unwrap(), 0);
+        tx.live(7, Bytes::from_static(b"voice"));
+        assert!(futures_util::poll!(&mut writing).is_pending());
+        assert_eq!(
+            audio.try_recv().expect("datagram during history"),
+            b"voice"[..]
+        );
+        tx.send(Outbound::Close).unwrap();
+        let mut rest = [0; 11];
+        let (away, read) = tokio::join!(&mut writing, peer.read_exact(&mut rest));
+        read.unwrap();
+        assert!(!away);
+        assert_eq!(&rest[3..], frame(FRAME_TEXT, b"history"));
+        assert_eq!(global.queued(), 0);
+    }
+
+    #[tokio::test]
+    async fn stream_fallback_never_splits_a_page_or_overtakes_an_earlier_frame() {
+        use crate::hub::SendBudget;
+        use hermod_proto::RoomEvent;
+        let global = SendBudget::new(4096);
+        let (tx, mut rx) = out_queue(2048, &global);
+        let (send, peer) = tokio::io::duplex(1);
+        let mut frames = FramedWrite::new(send, codec());
+        let mut read = FramedRead::new(peer, codec());
+        let (sent, mut audio) = mpsc::unbounded_channel();
+        let writing = write_to_device(
+            &mut rx,
+            &mut frames,
+            |b| {
+                if b == b"large"[..] {
+                    return false;
+                }
+                sent.send(b).unwrap();
+                true
+            },
+            Duration::from_secs(5),
+        );
+        tokio::pin!(writing);
+        let page = RoomEvent::Missed {
+            room: "Den".into(),
+            turns: Vec::new(),
+            more: false,
+        };
+        tx.room(&page, "page".into()).unwrap();
+        assert!(futures_util::poll!(&mut writing).is_pending());
+        tx.live(3, Bytes::from_static(b"large"));
+        tx.live(3, Bytes::from_static(b"small"));
+        tx.send(Outbound::GoingAway).unwrap();
+        let charged = global.queued();
+        assert!(futures_util::poll!(&mut writing).is_pending());
+        assert!(audio.try_recv().is_err());
+        assert_eq!(global.queued(), charged);
+        let drain = async {
+            for expected in [frame(FRAME_TEXT, b"page"), frame(FRAME_BINARY, b"large")] {
+                assert_eq!(read.next().await.unwrap().unwrap(), expected);
+            }
+        };
+        let (away, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(&mut writing, drain)
+        })
+        .await
+        .unwrap();
+        assert!(away);
+        assert_eq!(audio.try_recv().unwrap(), b"small"[..]);
+        assert!(audio.try_recv().is_err());
+        assert_eq!(global.queued(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn datagrams_cannot_extend_the_write_timeout() {
+        use crate::hub::SendBudget;
+        let global = SendBudget::new(4096);
+        let (tx, mut rx) = out_queue(2048, &global);
+        let (send, _peer) = tokio::io::duplex(1);
+        let mut frames = FramedWrite::new(send, codec());
+        let writing = write_to_device(&mut rx, &mut frames, |_| true, Duration::from_secs(5));
+        tokio::pin!(writing);
+        let page = hermod_proto::RoomEvent::Missed {
+            room: "Den".into(),
+            turns: Vec::new(),
+            more: false,
+        };
+        tx.room(&page, "page".into()).unwrap();
+        for _ in 0..5 {
+            assert!(futures_util::poll!(&mut writing).is_pending());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tx.live(3, Bytes::from_static(b"voice"));
+        }
+        assert_eq!(
+            futures_util::poll!(&mut writing),
+            std::task::Poll::Ready(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_start_is_a_barrier_even_when_its_write_blocks() {
+        use crate::hub::SendBudget;
+        let global = SendBudget::new(4096);
+        let (tx, mut rx) = out_queue(1024, &global);
+        let (send, _peer) = tokio::io::duplex(1);
+        let mut frames = FramedWrite::new(send, codec());
+        let writing = write_to_device(
+            &mut rx,
+            &mut frames,
+            |_| panic!("overtook the start"),
+            Duration::from_secs(5),
+        );
+        tokio::pin!(writing);
+        let start = hermod_proto::RoomEvent::TalkStarted {
+            room: "Den".into(),
+            stream: 7,
+            from: 1,
+            note: Vec::new(),
+        };
+        tx.room(&start, "start".into()).unwrap();
+        tx.live(7, Bytes::from_static(b"voice"));
+        assert!(futures_util::poll!(&mut writing).is_pending());
+        assert!(tx.send(Outbound::Text("x".repeat(1024))).is_err());
+        assert!(!writing.await);
+        assert_eq!(global.queued(), 0);
+    }
 
     #[test]
     fn frames_carry_their_kind() {
