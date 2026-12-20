@@ -19,7 +19,7 @@ action or exception to the rules for opening rooms is needed.
 
 If the starter or a returning member no longer has a device in
 the old group, a reviewer may need the original signed invitation
-and acceptance. Migration 0058 records the epoch of a successful
+and acceptance. The host records the epoch of a successful
 private ticket opening. It adds no copy of the ticket or label.
 The host checks the original audience and current access together.
 It seals the answer to one request on an authenticated connection.
@@ -37,8 +37,7 @@ leaves the review waiting. Staff cannot override it.
 
 ### Delivering account changes
 
-Migration 0047 replaces the old queue of device-list tasks. It
-discards old tasks that lack an account lifetime. The host checks
+Device-list changes go out through a delivery queue. The host checks
 the signed directory when a device binds. The home records the
 destination before forwarding a group start, adoption, join,
 restart or contact acceptance. It keeps no copy of the group.
@@ -145,7 +144,7 @@ does not populate the directory cache used to answer ordinary
 lookups. A higher signed list version already seen there still
 prevents use of an older list for the login.
 
-For a recipient on another server, migration 0046 lets that home
+For a recipient on another server, that home can
 remember the host before forwarding acceptance. It records the
 account lifetime, public identity key and destination. A retry or
 a second contact there needs no second route. No room or peer
@@ -588,14 +587,11 @@ version, restore a copy made before the upgrade.
 
 The program refuses a database that a development build made, with the
 same message. Data from development builds is not supported: start with
-a new database.
+a new database. That includes every database made before the schema was
+gathered into one migration in December 2026.
 
 The apps check the protocol version in the discovery document, and refuse
 a server whose version is not theirs, saying which one needs updating.
-
-Migration 0063 adds an index on room and item kind. Building it reads the
-stored history once and needs disk space for the index alongside the
-usual backup. It leaves the messages and recordings in place.
 
 ### The copy made before a database update
 

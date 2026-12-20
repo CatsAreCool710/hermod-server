@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Gather the database schema into one migration. Databases made before it are not supported: start with a new one.
+
 - Keep the start of a live voice burst when packets arrive together before the listener's connection can send them.
 
 - Give live voice and floor replies priority over queued messages and history. QUIC can keep relaying live audio while a history or message write waits for the listener.
@@ -14,7 +16,7 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 - Tell each app the server's talk time limit at login (`talk_seconds` in `welcome`), so it offers no longer limit for a new channel.
 
-- Apply text and voice history limits in the write that stores each item. Skip idle history, announcement and report cleanup writes. Migration 0063 indexes each room's history by kind.
+- Apply text and voice history limits in the write that stores each item. Skip idle history, announcement and report cleanup writes.
 
 - `hermod-server setup`: a guided setup, first or again, one plain question at a time, with `--answers FILE` and `--dry-run`. It edits the config keeping its comments, shows the change line by line, copies the old file, runs `config check`, makes the Owner account, and lists the commands left to run. `scripts/install.sh` runs it.
 - The web pages carry the server's name ("Welcome to NAME", and NAME in every title), description, logo (`hermod-server brand logo FILE`, PNG or WebP, re-encoded) and accent colors, refused below 4.5 to 1 contrast. "Powered by Hermod" is on every page.
