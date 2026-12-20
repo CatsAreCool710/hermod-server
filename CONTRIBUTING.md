@@ -138,6 +138,11 @@ Compare like builds and keep the ordinary measurement as a control.
 
 ## Versions
 
+The owner declares the protocol freeze. Until then keep protocol
+version 1 and update all implementations together without compatibility
+shims. After the freeze, raise `PROTOCOL_VERSION` for every incompatible
+wire change. Record the protocol revision with each release.
+
 Versions follow [Semantic Versioning](https://semver.org). The repository
 has one version, in `[workspace.package]` in `Cargo.toml`, which every crate
 inherits; release tags are `vX.Y.Z`. Before 1.0, a breaking change or a new
@@ -280,7 +285,8 @@ Two rules hold for every change:
 
 - The server must not be able to hear or read what is said, or anyone's
   lists or keys: those stay end-to-end encrypted. It must not log
-  conversations. Admins cannot snoop, by design.
+  conversations. Staff can't read or hear your conversations. If someone
+  reports a message, staff see what that person chose to send them.
 - The apps must work fully with a screen reader: native controls with
   labels, and announcements spoken through it.
 - The apps must also be clear to sighted people: a tidy layout, visible

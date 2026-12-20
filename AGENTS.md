@@ -37,10 +37,11 @@ Operator commands go in subject groups (`user`, `channel`, `room`,
 ## Rules that hold for every change
 
 - **Privacy.** The server must never be able to hear or read what people
-  say, or see their lists or keys. It knows who talks to whom and when,
-  like a Matrix server; content stays end-to-end encrypted (MLS for
-  groups, SFrame for audio). Admins cannot snoop, by design. Never log
-  conversation content, keys, passwords, tokens or login links.
+  say, or see their lists or keys. It knows who talks to whom and when.
+  Content stays end-to-end encrypted (MLS for groups, SFrame for audio).
+  Staff can't read or hear your conversations. If someone reports a message,
+  staff see what that person chose to send them. Never log conversation
+  content, keys, passwords, tokens or login links.
 - **Deniability as in other MLS apps.** Voice is deniable; text and notes
   are signed. Add nothing that proves who said what to a third party, and
   never put signatures in abuse reports.
@@ -52,8 +53,9 @@ Operator commands go in subject groups (`user`, `channel`, `room`,
   above all for cryptography, formats and protocols. Write code by hand
   only where no library fits, and say why in the commit. sqlx stays on
   0.8.
-- **Unreleased.** The protocol version stays 1 and there are no
-  compatibility shims: change the format and the code together.
+- Keep protocol version 1 until the owner declares the freeze. Change
+  all implementations together without compatibility shims. After the
+  freeze, bump the version for every incompatible change.
 - **Names in examples and tests.** Only `example.org`, `example.net`,
   `*.example`, `hermod.test` and other reserved names, and test people
   such as Kim, Sam and Ana. Never real domains, real people, personal
