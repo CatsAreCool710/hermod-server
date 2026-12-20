@@ -241,6 +241,7 @@ fn link_error(tx: &OutTx, conn: u64, message: String) {
         tx,
         conn,
         RoomEvent::Error {
+            edit: None,
             press: None,
             room: None,
             request: None,

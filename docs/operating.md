@@ -4,6 +4,13 @@ The day-to-day running of a Hermod server: its commands, logs,
 crashes, stopping and restarting, backups, upgrades, stored history,
 announcements, channels, federation, limits and what a server needs.
 
+### Channel changes across servers
+
+The server carries the submitting device's edit id through federation.
+A refusal identifies a single edit. If the connection ends before the
+outcome is known, the moderator sees that the change is unconfirmed.
+Check the channel's current staff and rules before trying again.
+
 ### Staging a private channel restart
 
 When all devices in a private channel are due for removal, a

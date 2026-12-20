@@ -2674,6 +2674,7 @@ async fn notes_for_one_account_are_rate_limited() {
         match recv_room(&mut sam.ws).await {
             RoomEvent::Delivered { .. } => delivered += 1,
             RoomEvent::Error {
+                edit: None,
                 press: None,
                 room: None,
                 request: None,
@@ -2785,7 +2786,7 @@ async fn notes_wait_in_the_inbox_and_reach_every_device() {
         )
         .await;
         assert!(
-            matches!(recv_room(&mut sam.ws).await, RoomEvent::Error {press:None, room: None, request: None, message } if message.contains("not the size every note is")),
+            matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { edit:None,press:None, room: None, request: None, message } if message.contains("not the size every note is")),
             "{size}"
         );
     }
@@ -2808,7 +2809,7 @@ async fn rooms_open_only_with_their_key() {
     }
     send_room(&mut kim.ws, stolen).await;
     assert!(
-        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error {press:None, room: None, request: None, message } if message.contains("do not have access"))
+        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { edit:None,press:None, room: None, request: None, message } if message.contains("do not have access"))
     );
     let other = RoomKey::random();
     let squat = RoomRequest::Open {
@@ -3528,6 +3529,7 @@ async fn a_quality_cap_refuses_a_higher_quality_at_any_packet_length() {
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             policy: signer.sign_policy(&Policy {
                 room: room.clone(),
@@ -4096,7 +4098,7 @@ async fn contact_rooms_close_and_channel_rooms_do_not() {
     let kim = &mut founder.person;
     send_room(&mut kim.ws, RoomRequest::Close { room: channel.id() }).await;
     assert!(
-        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error {press:None, room: None, request: None, message } if message.contains("cannot be closed"))
+        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { edit:None,press:None, room: None, request: None, message } if message.contains("cannot be closed"))
     );
     assert!(server.db.room_epoch(&channel.id()).await.unwrap().is_some());
 
@@ -4144,6 +4146,7 @@ async fn a_reserved_channel_name_is_refused_with_a_clear_message() {
         assert_eq!(
             recv_room(&mut kim.ws).await,
             RoomEvent::Error {
+                edit: None,
                 press: None,
                 room: None,
                 request: None,
@@ -4190,7 +4193,7 @@ async fn only_the_channel_admins_moderate() {
     )
     .await;
     assert!(
-        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error {press:None, room: None, request: None, message } if message.contains("Only channel staff"))
+        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { edit:None,press:None, room: None, request: None, message } if message.contains("Only channel staff"))
     );
     let rules = |version| Policy {
         room: room.clone(),
@@ -4198,9 +4201,11 @@ async fn only_the_channel_admins_moderate() {
         talk_limit: 10,
         ..Policy::default()
     };
+    let submission = hermod_proto::binding::Id::fresh();
     send_room(
         &mut sam.ws,
         RoomRequest::SetPolicy {
+            edit: submission,
             room: room.clone(),
             policy: eve.sign_policy(&rules(1)),
         },
@@ -4208,8 +4213,8 @@ async fn only_the_channel_admins_moderate() {
     .await;
     assert!(matches!(
         recv_room(&mut sam.ws).await,
-        RoomEvent::Error { room: Some(id), request: Some(action), press: None, .. }
-            if id == room && action == "set_policy"
+        RoomEvent::Error { room: Some(id), request: Some(action), edit:Some(got),press: None, .. }
+            if got==submission && id == room && action == "set_policy"
     ));
     // Signed an hour ago, it does not work: a kick is acted on as it
     // is signed.
@@ -4232,9 +4237,11 @@ async fn only_the_channel_admins_moderate() {
     ));
 
     // The admin's rules go to everyone; older ones are refused.
+    let accepted = hermod_proto::binding::Id::fresh();
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
+            edit: accepted,
             room: room.clone(),
             policy: admin.sign_policy(&rules(2)),
         },
@@ -4242,12 +4249,16 @@ async fn only_the_channel_admins_moderate() {
     .await;
     assert!(matches!(
         recv_room(&mut sam.ws).await,
-        RoomEvent::ChannelChanged { talk_limit: 10, .. }
+        RoomEvent::ChannelChanged { edit: Some(id), talk_limit: 10, .. } if id==accepted
     ));
-    recv_room(&mut kim.ws).await;
+    assert!(
+        matches!(recv_room(&mut kim.ws).await,RoomEvent::ChannelChanged{edit:Some(id),..} if id==accepted)
+    );
+    let conflict = hermod_proto::binding::Id::fresh();
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
+            edit: conflict,
             room: room.clone(),
             policy: admin.sign_policy(&rules(1)),
         },
@@ -4257,10 +4268,12 @@ async fn only_the_channel_admins_moderate() {
     // change again on top of.
     match recv_room(&mut kim.ws).await {
         RoomEvent::RulesOutdated {
+            edit,
             room: r,
             state,
             talk_limit,
         } => {
+            assert_eq!(edit, conflict);
             assert_eq!(r, room);
             assert_eq!(talk_limit, 10);
             let current = state
@@ -4330,6 +4343,7 @@ async fn channels_keep_banned_accounts_out() {
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             policy: admin.sign_policy(&rules(1, &["ANA@example.org"])),
         },
@@ -4400,6 +4414,7 @@ async fn channels_keep_banned_accounts_out() {
     send_room(
         &mut kim.ws,
         RoomRequest::SetAdmins {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             roster: eve.0.sign_roster(&at.roster(vec![eve.admin()])),
             policy: eve.sign_policy_under(&banned, 2),
@@ -4410,9 +4425,11 @@ async fn channels_keep_banned_accounts_out() {
         recv_room(&mut kim.ws).await,
         RoomEvent::RulesOutdated { .. }
     ));
+    let submission = hermod_proto::binding::Id::fresh();
     send_room(
         &mut kim.ws,
         RoomRequest::SetAdmins {
+            edit: submission,
             room: room.clone(),
             roster: both.clone(),
             policy: eve.sign_policy_under(&banned, 2),
@@ -4421,10 +4438,11 @@ async fn channels_keep_banned_accounts_out() {
     .await;
     assert!(matches!(
         recv_room(&mut kim.ws).await,
-        RoomEvent::Error { room: Some(id), request: Some(action), press: None, .. }
-            if id == room && action == "set_admins"
+        RoomEvent::Error { room: Some(id), request: Some(action), edit:Some(got),press: None, .. }
+            if got==submission && id == room && action == "set_admins"
     ));
     let change = RoomRequest::SetAdmins {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         roster: both,
         policy: admin.sign_policy_under(&banned, 2),
@@ -4444,6 +4462,7 @@ async fn channels_keep_banned_accounts_out() {
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             policy: admin.sign_policy_under(&rules(3, &[]), 1),
         },
@@ -4459,6 +4478,7 @@ async fn channels_keep_banned_accounts_out() {
     send_room(
         &mut kim.ws,
         RoomRequest::SetAdmins {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             roster: admin.0.sign_roster(&at.roster(vec![staff(
                 &admin,
@@ -4479,6 +4499,7 @@ async fn channels_keep_banned_accounts_out() {
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             policy: next.sign_policy_under(&rules(4, &[]), 3),
         },
@@ -4499,6 +4520,7 @@ async fn channels_keep_banned_accounts_out() {
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             policy: admin.sign_policy_under(&rules(4, &[]), 3),
         },
@@ -4948,7 +4970,7 @@ async fn nudges_reach_contacts_and_channels_only_from_admins() {
     )
     .await;
     assert!(
-        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error {press:None, room: None, request: None, message } if message.contains("Wait"))
+        matches!(recv_room(&mut kim.ws).await, RoomEvent::Error { edit:None,press:None, room: None, request: None, message } if message.contains("Wait"))
     );
     quiet(&mut sam.ws).await;
 
@@ -4989,7 +5011,7 @@ async fn nudges_reach_contacts_and_channels_only_from_admins() {
     )
     .await;
     assert!(
-        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error {press:None, room: None, request: None, message } if message.contains("Admins"))
+        matches!(recv_room(&mut sam.ws).await, RoomEvent::Error { edit:None,press:None, room: None, request: None, message } if message.contains("Admins"))
     );
     send_room(
         &mut sam.ws,
@@ -5480,6 +5502,7 @@ async fn error_saying(ws: &mut Ws, says: &str) {
 async fn refused(ws: &mut Ws, room: &str, request: &str, says: &str) {
     match recv_room(ws).await {
         RoomEvent::Error {
+            edit: None,
             press: None,
             room: Some(r),
             request: Some(q),
@@ -5601,6 +5624,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             policy: admin.sign_policy(&rules(1, false, &["ana@example.org"])),
         },
@@ -5612,6 +5636,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             policy: admin.sign_policy(&rules(1, true, &["ana@example.org"])),
         },
@@ -5668,6 +5693,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
+            edit: hermod_proto::binding::Id::fresh(),
             room: hiking.id(),
             policy: named.sign_policy(&Policy {
                 room: hiking.id(),
@@ -5810,6 +5836,7 @@ async fn channel_welcome_messages_are_kept_sealed() {
     send_room(&mut sam.ws, welcome(2, b"unasked", None)).await;
     error_saying(&mut sam.ws, "no welcome message").await;
     let rules = |version, welcome: Option<Vec<u8>>| RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: admin.sign_policy(&Policy {
             room: room.clone(),
@@ -7398,6 +7425,7 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
     send_room(
         &mut ana.ws,
         RoomRequest::SetAdmins {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             roster: ana_key.0.sign_roster(&at.roster(more)),
             policy: ana_key.sign_policy_under(
@@ -9143,6 +9171,7 @@ async fn a_channels_staff_act_only_on_those_below_them() {
         ..Default::default()
     };
     let set = |by: &ChannelAdmin, rules: &Policy| RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: by.sign_policy(rules),
     };
@@ -9201,6 +9230,7 @@ async fn a_channels_staff_act_only_on_those_below_them() {
     };
     let set_staff =
         |team: Vec<hermod_proto::moderation::Admin>, rules: &Policy| RoomRequest::SetAdmins {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             roster: kim_key.0.sign_roster(&at.roster(team)),
             policy: kim_key.sign_policy_under(rules, 2),
@@ -10296,6 +10326,7 @@ async fn an_invite_only_channel_takes_new_members_only_with_a_ticket() {
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             policy: admin.sign_policy(&Policy {
                 room: room.clone(),
@@ -10513,6 +10544,7 @@ async fn a_ticket_follows_membership_and_lapses_with_its_maker() {
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             policy: admin.sign_policy(&Policy {
                 room: room.clone(),
@@ -10688,6 +10720,7 @@ async fn a_kick_from_an_invite_only_channel_ends_the_membership() {
 async fn turned_down(person: &mut Person, room: &str, request: &str, says: &str) {
     match answer(person).await {
         RoomEvent::Error {
+            edit: None,
             press: None,
             room: Some(r),
             request: Some(q),
@@ -11394,6 +11427,7 @@ async fn people_ask_to_join_a_listed_channel_and_its_admins_answer() {
         ..Policy::default()
     };
     let set_rules = |policy: Policy| RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: secret.sign_policy(&Policy {
             roster: 1,
@@ -11967,6 +12001,7 @@ async fn promote_ana(
     send_room(
         &mut kim.ws,
         RoomRequest::SetAdmins {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             roster: owner.0.sign_roster(&current.next().unwrap().roster(team)),
             policy: owner.sign_policy_under(
@@ -12867,6 +12902,7 @@ async fn a_listener_is_refused_the_floor_and_messages() {
     send_room(
         &mut ana.ws,
         RoomRequest::SetPolicy {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             policy: forger.sign_policy(&rules(1, &["kim@example.org", "sam@example.org"])),
         },
@@ -12886,6 +12922,7 @@ async fn a_listener_is_refused_the_floor_and_messages() {
         send_room(
             &mut kim.ws,
             RoomRequest::SetPolicy {
+                edit: hermod_proto::binding::Id::fresh(),
                 room: room.clone(),
                 policy: admin.sign_policy(&listing(1, vec![bad.into()])),
             },
@@ -12903,6 +12940,7 @@ async fn a_listener_is_refused_the_floor_and_messages() {
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             policy: admin.0.sign_policy(&Policy {
                 roster: 1,
@@ -12939,6 +12977,7 @@ async fn a_listener_is_refused_the_floor_and_messages() {
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             policy: admin.sign_policy(&rules(
                 1,
@@ -12981,6 +13020,7 @@ async fn a_listener_is_refused_the_floor_and_messages() {
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             policy: admin.sign_policy(&rules(2, &["ana@example.org"])),
         },

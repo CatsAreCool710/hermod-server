@@ -791,7 +791,7 @@ async fn dispatch(
                     crate::db::deliver_notices(state, state.db.new_offer(&mutation).await?);
                     crate::db::deliver_notices(state, state.db.room_notices(room).await?);
                     if let Some((_, Some(current))) = state.db.channel_by_room(room).await? {
-                        super::channel_changed(state, room, current);
+                        super::channel_changed(state, room, current, None);
                     }
                 }
                 return Ok(event);

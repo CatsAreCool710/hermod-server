@@ -1282,6 +1282,7 @@ async fn a_message_sealed_in_an_epoch_the_group_left_is_turned_away() {
     sam.ask(write(group.position.epoch - 1, b"old")).await;
     let refused = loop {
         if let RoomEvent::Error {
+            edit: None,
             press: None,
             room,
             request,
@@ -3644,6 +3645,7 @@ async fn a_channels_staff_act_from_another_server() {
 
     // Rules signed on another server reach everyone, through the hub.
     sam.ask(RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: sam_secret.sign_policy(&rules(&room, 1, &[])),
     })
@@ -3854,6 +3856,7 @@ async fn a_channels_staff_act_from_another_server() {
         .await;
     ana.hears().await;
     sam.ask(RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: sam_secret.sign_policy(&rules(&room, 2, &[&ana.address])),
     })
@@ -3868,6 +3871,7 @@ async fn a_channels_staff_act_from_another_server() {
 
     // A ban names a whole address or a whole server.
     sam.ask(RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: sam_secret.sign_policy(&rules(&room, 3, &["ana"])),
     })
@@ -3875,6 +3879,7 @@ async fn a_channels_staff_act_from_another_server() {
     assert!(refused(&mut sam).await.contains("whole address"));
     // A whole server: everyone there is kept out.
     kim.ask(RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: kim_secret.sign_policy(&rules(&room, 3, &[&format!("@{EDU}")])),
     })
@@ -4082,6 +4087,7 @@ async fn staff_on_another_server_do_not_act_on_those_above_them() {
     // He does not change the rules, to ban the admin or anyone else.
     for banned in [ana.address.clone(), format!("bo@{EDU}")] {
         sam.ask(RoomRequest::SetPolicy {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             policy: sam_secret.sign_policy(&Policy {
                 room: room.clone(),
@@ -4247,6 +4253,7 @@ async fn a_follower_keeps_its_own_people_to_a_channels_bans() {
         &LinkFrame::Events {
             to: vec![ana_conn],
             event: RoomEvent::ChannelChanged {
+                edit: Some(hermod_proto::binding::Id::fresh()),
                 room: room.clone(),
                 state: channel(2, &format!("@{NET}"), &[]),
                 talk_limit: 60,
@@ -5604,12 +5611,14 @@ async fn a_channel_takes_people_only_from_the_servers_on_its_list() {
 
     // A list names domains, and the channel's own server among them.
     kim.ask(RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: kim_secret.sign_policy(&rules(1, &[ORG, "not a domain"])),
     })
     .await;
     assert!(refused(&mut kim).await.contains("64 domains"));
     kim.ask(RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: kim_secret.sign_policy(&rules(1, &[NET])),
     })
@@ -5621,6 +5630,7 @@ async fn a_channel_takes_people_only_from_the_servers_on_its_list() {
     );
     // An admin's list does not leave out the server of an owner.
     sam.ask(RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: sam_secret.sign_policy(&rules(1, &[NET])),
     })
@@ -5630,6 +5640,7 @@ async fn a_channel_takes_people_only_from_the_servers_on_its_list() {
     // Two servers on the list: the third server's people are put out,
     // after the rules that say so, and are not let back in.
     kim.ask(RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: kim_secret.sign_policy(&rules(1, &[ORG, NET])),
     })
@@ -5680,6 +5691,7 @@ async fn a_channel_takes_people_only_from_the_servers_on_its_list() {
 
     // With no list, any server again.
     kim.ask(RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: kim_secret.sign_policy(&rules(2, &[])),
     })
@@ -6289,6 +6301,7 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
     // One of the two on a server is banned: the other is still in the
     // channel, and their server goes on following it.
     kim.ask(RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: rules(1, &[&sam_address]),
     })
@@ -6304,6 +6317,7 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
     // The other is banned too. Their server has nobody left in the
     // channel: it follows it no more, and deletes what it kept.
     kim.ask(RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: rules(2, &[&sam_address, &ana_address]),
     })
@@ -6338,6 +6352,7 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
     // One of them is let back in: their server follows it again from
     // when they open it.
     kim.ask(RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: rules(3, &[&sam_address]),
     })
@@ -6393,6 +6408,7 @@ async fn a_server_with_nobody_left_in_a_channel_follows_it_no_more() {
 
     // Only the channel's signed rules remove her. This is also true after a rejoin.
     kim.ask(RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: rules(4, &[&sam_address, &ana_address]),
     })
@@ -6560,6 +6576,7 @@ async fn staff_on_another_server_do_not_act_on_those_of_their_own_rank() {
     let ana_address = ana.address.clone();
     for banned in [ana_address.clone(), format!("@{EDU}")] {
         sam.ask(RoomRequest::SetPolicy {
+            edit: hermod_proto::binding::Id::fresh(),
             room: room.clone(),
             policy: sam_secret.sign_policy(&rules(1, &[&banned])),
         })
@@ -6586,6 +6603,7 @@ async fn staff_on_another_server_do_not_act_on_those_of_their_own_rank() {
     );
     // The owner, above both, bans her: she is put out.
     kim.ask(RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: kim_secret.sign_policy(&rules(1, &[&ana_address])),
     })
@@ -6599,6 +6617,7 @@ async fn staff_on_another_server_do_not_act_on_those_of_their_own_rank() {
     let mut next = rules(2, &[&ana_address]);
     next.talk_limit = 20;
     sam.ask(RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: sam_secret.sign_policy(&next),
     })
@@ -7627,6 +7646,7 @@ async fn the_hosting_server_checks_the_join_tickets_of_other_servers_accounts() 
     // The owner lists Sam as a Listener in the signed rules: the hub
     // holds him to them from another server too.
     kim.ask(RoomRequest::SetPolicy {
+        edit: hermod_proto::binding::Id::fresh(),
         room: room.clone(),
         policy: kim_secret.sign_policy(&hermod_proto::moderation::Policy {
             room: room.clone(),

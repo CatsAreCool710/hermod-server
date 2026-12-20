@@ -964,6 +964,7 @@ pub(crate) async fn route(
                 open(state, &federation, conn, user_id, challenge, wanted, intro).await;
             } else {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -1194,6 +1195,7 @@ async fn open(
     let send = |event: RoomEvent| state.rooms.lock().send(conn, &event);
     let refuse = |message: &str| {
         send(RoomEvent::Error {
+            edit: None,
             press: None,
             room: None,
             request: None,
@@ -1350,6 +1352,7 @@ async fn for_hub(
             state.rooms.lock().send(
                 conn,
                 &RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -1425,6 +1428,7 @@ async fn for_hub(
                         }
                     } else {
                         send(RoomEvent::Error {
+                            edit: None,
                             press: None,
                             room: None,
                             request: None,
@@ -1433,6 +1437,7 @@ async fn for_hub(
                     }
                 }
                 Err(message) => send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -1496,6 +1501,7 @@ async fn for_hub(
                 && quality > highest
             {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: Some(press),
                     room: Some(room.clone()),
                     request: Some("talk_start".into()),
@@ -1533,6 +1539,7 @@ async fn for_hub(
                 });
             } else if !up || !following.ask(conn, hub, key, request) {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: Some(press),
                     room: Some(name),
                     request: Some("talk_start".into()),

@@ -1522,6 +1522,7 @@ impl Rooms {
             self.send(
                 conn,
                 &RoomEvent::Error {
+                    edit: None,
                     press: Some(press),
                     room: Some(room.into()),
                     request: Some("talk_start".into()),
@@ -1541,6 +1542,7 @@ impl Rooms {
             self.send(
                 conn,
                 &RoomEvent::Error {
+                    edit: None,
                     press: Some(press),
                     room: Some(room.to_string()),
                     request: Some("talk_start".into()),
@@ -1575,6 +1577,7 @@ impl Rooms {
                 self.send(
                     conn,
                     &RoomEvent::Error {
+                        edit: None,
                         press: Some(press),
                         room: Some(room.into()),
                         request: Some("talk_start".into()),
@@ -1588,6 +1591,7 @@ impl Rooms {
             self.send(
                 conn,
                 &RoomEvent::Error {
+                    edit: None,
                     press: Some(press),
                     room: Some(room.into()),
                     request: Some("talk_start".into()),
@@ -1608,6 +1612,7 @@ impl Rooms {
                 self.send(
                     conn,
                     &RoomEvent::Error {
+                        edit: None,
                         press: Some(press),
                         room: Some(room.to_string()),
                         request: Some("talk_start".into()),
@@ -2081,12 +2086,16 @@ async fn answer(
 /// error for a mutation prompts a Status check for that submission.
 pub(crate) enum ReplyTo {
     Talk(String, u32),
+    Edit(String, hermod_proto::binding::Id),
     Change(hermod_proto::record::Digest),
     Other,
 }
 
 pub(crate) fn reply_to(request: &RoomRequest) -> ReplyTo {
     match request {
+        RoomRequest::SetAdmins { room, edit, .. } | RoomRequest::SetPolicy { room, edit, .. } => {
+            ReplyTo::Edit(room.clone(), *edit)
+        }
         RoomRequest::TalkStart { room, press, .. } => ReplyTo::Talk(room.clone(), *press),
         RoomRequest::Group { action, .. } => group_reply(action),
         _ => ReplyTo::Other,
@@ -2102,7 +2111,15 @@ pub(crate) fn group_reply(action: &hermod_proto::wire::Request) -> ReplyTo {
 
 pub(crate) fn turned_away(reply: ReplyTo, message: String) -> RoomEvent {
     match reply {
+        ReplyTo::Edit(room, edit) => RoomEvent::Error {
+            edit: Some(edit),
+            room: Some(room),
+            request: Some("edit_unknown".into()),
+            press: None,
+            message,
+        },
         ReplyTo::Talk(room, press) => RoomEvent::Error {
+            edit: None,
             press: Some(press),
             room: Some(room),
             request: Some("talk_start".into()),
@@ -2116,6 +2133,7 @@ pub(crate) fn turned_away(reply: ReplyTo, message: String) -> RoomEvent {
             }),
         },
         ReplyTo::Other => RoomEvent::Error {
+            edit: None,
             press: None,
             room: None,
             request: None,
@@ -2375,16 +2393,21 @@ async fn handle_inner(
     // can come after ChannelChanged and must not cancel the next edit.
     let waiting = match &request {
         RoomRequest::TalkStart { room, press, .. } => {
-            Some((room.clone(), "talk_start", Some(*press)))
+            Some((room.clone(), "talk_start", Some(*press), None))
         }
-        RoomRequest::SetPolicy { room, .. } => Some((room.clone(), "set_policy", None)),
-        RoomRequest::SetAdmins { room, .. } => Some((room.clone(), "set_admins", None)),
+        RoomRequest::SetPolicy { room, edit, .. } => {
+            Some((room.clone(), "set_policy", None, Some(*edit)))
+        }
+        RoomRequest::SetAdmins { room, edit, .. } => {
+            Some((room.clone(), "set_admins", None, Some(*edit)))
+        }
         _ => None,
     };
     let send = |mut event: RoomEvent| {
         if let (
-            Some((key, action, id)),
+            Some((key, action, id, submission)),
             RoomEvent::Error {
+                edit,
                 room,
                 request,
                 press,
@@ -2395,6 +2418,7 @@ async fn handle_inner(
             *room = Some(key.clone());
             *request = Some((*action).into());
             *press = *id;
+            *edit = *submission;
         }
         state.rooms.lock().send(conn, &event)
     };
@@ -2409,6 +2433,7 @@ async fn handle_inner(
     };
     let paused = |room: &str, request: &str| {
         send(RoomEvent::Error {
+            edit: None,
             press: None,
             room: Some(room.into()),
             request: Some(request.into()),
@@ -2424,6 +2449,7 @@ async fn handle_inner(
         && state.rooms.lock().is_moved(room)
     {
         return Ok(send(RoomEvent::Error {
+            edit: None,
             press: None,
             room: None,
             request: None,
@@ -2434,6 +2460,7 @@ async fn handle_inner(
         && let Some(message) = not_for_remote(&request)
     {
         return Ok(send(RoomEvent::Error {
+            edit: None,
             press: None,
             room: None,
             request: None,
@@ -2452,6 +2479,7 @@ async fn handle_inner(
                 || (who.remote && hub.is_none())
             {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -2476,6 +2504,7 @@ async fn handle_inner(
                 }),
                 None if poll => {}
                 None => send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: Some("group".into()),
@@ -2492,6 +2521,7 @@ async fn handle_inner(
                 Ok(placed) => placed,
                 Err(message) => {
                     return Ok(send(RoomEvent::Error {
+                        edit: None,
                         press: None,
                         room: None,
                         request: None,
@@ -2598,6 +2628,7 @@ async fn handle_inner(
         RoomRequest::LogConsistency { domain, sizes } => {
             if sizes.len() > 2 {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: Some("log_consistency".into()),
@@ -2658,6 +2689,7 @@ async fn handle_inner(
                 Ok(placed) => placed,
                 Err(message) => {
                     return Ok(send(RoomEvent::Error {
+                        edit: None,
                         press: None,
                         room: None,
                         request: None,
@@ -2778,6 +2810,7 @@ async fn handle_inner(
             signature,
         } => {
             let err = |message: String| RoomEvent::Error {
+                edit: None,
                 press: None,
                 room: Some(room.clone()),
                 request: Some("list_channel".into()),
@@ -2853,6 +2886,7 @@ async fn handle_inner(
         }
         RoomRequest::UnlistChannel { room, signature } => {
             let err = |message: &str| RoomEvent::Error {
+                edit: None,
                 press: None,
                 room: Some(room.clone()),
                 request: Some("unlist_channel".into()),
@@ -2888,6 +2922,7 @@ async fn handle_inner(
                 Ok(placed) => placed,
                 Err(message) => {
                     return Ok(send(RoomEvent::Error {
+                        edit: None,
                         press: None,
                         room: None,
                         request: Some("ask_to_join".into()),
@@ -2945,6 +2980,7 @@ async fn handle_inner(
             signature,
         } => {
             let err = |message: &str| RoomEvent::Error {
+                edit: None,
                 press: None,
                 room: Some(room.clone()),
                 request: Some("answer_join_request".into()),
@@ -2973,6 +3009,7 @@ async fn handle_inner(
         } => {
             if db.is_restricted(user_id).await? {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -2985,6 +3022,7 @@ async fn handle_inner(
             let (name, reach) = match state.config.place_channel_reach(&name) {
                 Ok((_, Some(domain), _)) => {
                     return Ok(send(RoomEvent::Error {
+                        edit: None,
                         press: None,
                         room: None,
                         request: None,
@@ -2994,6 +3032,7 @@ async fn handle_inner(
                 Ok((name, None, typed)) => (name, typed.unwrap_or(crate::db::reach_of(!federated))),
                 Err(message) => {
                     return Ok(send(RoomEvent::Error {
+                        edit: None,
                         press: None,
                         room: None,
                         request: None,
@@ -3005,6 +3044,7 @@ async fn handle_inner(
                 Ok(name) => name,
                 Err(message) => {
                     return Ok(send(RoomEvent::Error {
+                        edit: None,
                         press: None,
                         room: None,
                         request: None,
@@ -3014,6 +3054,7 @@ async fn handle_inner(
             };
             if reach == Reach::Federated && state.federation.is_none() {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3022,6 +3063,7 @@ async fn handle_inner(
             }
             if reach == Reach::Federated && who.local {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3034,6 +3076,7 @@ async fn handle_inner(
             let Some(first) = first_state(&room, roster, rules, false, &state.config.domain, reach)
             else {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3045,6 +3088,7 @@ async fn handle_inner(
                 && let Some(message) = local_on_staff(state, &admins.roster.admins).await?
             {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3054,6 +3098,7 @@ async fn handle_inner(
             let role = who.role(state).await?;
             if !hermod_proto::ChannelRules::can_create_public(role) {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3100,6 +3145,7 @@ async fn handle_inner(
                     })
                 }
                 Err(message) => send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3117,6 +3163,7 @@ async fn handle_inner(
             let reach = crate::db::reach_of(!federated);
             if federated && state.federation.is_none() {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3125,6 +3172,7 @@ async fn handle_inner(
             }
             if federated && who.local {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3134,6 +3182,7 @@ async fn handle_inner(
             let Some(first) = first_state(&room, roster, rules, true, &state.config.domain, reach)
             else {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3145,6 +3194,7 @@ async fn handle_inner(
                 && let Some(message) = local_on_staff(state, &admins.roster.admins).await?
             {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3153,6 +3203,7 @@ async fn handle_inner(
             }
             if !RoomKind::Private.matches(&auth_key, &room) {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3162,6 +3213,7 @@ async fn handle_inner(
             let role = who.role(state).await?;
             if !state.settings().channels.private.allow(role) {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3191,12 +3243,14 @@ async fn handle_inner(
                     send(RoomEvent::PrivateChannel { room })
                 }
                 Ok(false) => send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
                     message: "That conversation already exists.".into(),
                 }),
                 Err(message) => send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3212,6 +3266,7 @@ async fn handle_inner(
         } => {
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
@@ -3220,6 +3275,7 @@ async fn handle_inner(
             }
             if data.len() > MAX_SEALED_WELCOME {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
@@ -3228,6 +3284,7 @@ async fn handle_inner(
             }
             if !state.throttle.edit(user_id) {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
@@ -3237,6 +3294,7 @@ async fn handle_inner(
             let _writing = state.room_locks.lock(&room).await;
             let Some((_, channel)) = db.channel_by_room(&room).await? else {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
@@ -3251,6 +3309,7 @@ async fn handle_inner(
                 .and_then(|p| p.welcome);
             if pinned.is_none() {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
@@ -3259,6 +3318,7 @@ async fn handle_inner(
             }
             if db.room_epoch(&room).await? != Some(epoch) {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: Some(room.clone()),
                     request: Some("set_welcome".into()),
@@ -3311,6 +3371,7 @@ async fn handle_inner(
             // says nothing of what it is: one that is not, no app made.
             if data.len() != MAX_NOTE {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3319,6 +3380,7 @@ async fn handle_inner(
                 return Ok(());
             }
             let error = |message: String| RoomEvent::Error {
+                edit: None,
                 press: None,
                 room: None,
                 request: None,
@@ -3418,6 +3480,7 @@ async fn handle_inner(
             let watch = watch.filter(|_| !who.remote);
             if !valid_room(&room) {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3427,6 +3490,7 @@ async fn handle_inner(
             }
             if watch.as_ref().is_some_and(|w| w.len() > MAX_WATCH) {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3439,6 +3503,7 @@ async fn handle_inner(
             let now = u64::try_from(history::now()).unwrap_or(0);
             if who.remote && at.is_some_and(|at| at.abs_diff(now) > REMOTE_PROOF_SECONDS) {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: Some(room),
                     request: Some("open".into()),
@@ -3458,6 +3523,7 @@ async fn handle_inner(
                     || db.hidden_from_other_servers(&room).await?)
             {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3486,6 +3552,7 @@ async fn handle_inner(
             };
             if !proved {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3541,6 +3608,7 @@ async fn handle_inner(
                         .await?)
             {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3584,6 +3652,7 @@ async fn handle_inner(
             };
             if hidden {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3620,6 +3689,7 @@ async fn handle_inner(
             let public_channel = found.as_ref().is_some_and(|(name, _)| name.is_some());
             if is_channel {
                 let refuse = |message: &str| RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: Some(room.clone()),
                     request: Some("open".into()),
@@ -3845,6 +3915,7 @@ async fn handle_inner(
             };
             let Some((sub, others)) = opened else {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -3993,6 +4064,7 @@ async fn handle_inner(
             signature,
         } => {
             let err = |message: &str| RoomEvent::Error {
+                edit: None,
                 press: None,
                 room: Some(room.clone()),
                 request: Some("create_ticket".into()),
@@ -4118,6 +4190,7 @@ async fn handle_inner(
         RoomRequest::ListTickets { room, signature } => {
             if ticket_rules(state, conn, &room).await?.is_none() {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: Some(room),
                     request: Some("list_tickets".into()),
@@ -4138,6 +4211,7 @@ async fn handle_inner(
             signature,
         } => {
             let err = |message: &str| RoomEvent::Error {
+                edit: None,
                 press: None,
                 room: Some(room.clone()),
                 request: Some("revoke_ticket".into()),
@@ -4164,6 +4238,7 @@ async fn handle_inner(
         }
         RoomRequest::RevokeTickets { room, signature } => {
             let err = |message: &str| RoomEvent::Error {
+                edit: None,
                 press: None,
                 room: Some(room.clone()),
                 request: Some("revoke_tickets".into()),
@@ -4183,6 +4258,7 @@ async fn handle_inner(
         }
         RoomRequest::KeepGuest { room, action } => {
             let err = |message: &str| RoomEvent::Error {
+                edit: None,
                 press: None,
                 room: Some(room.clone()),
                 request: Some("keep_guest".into()),
@@ -4216,6 +4292,7 @@ async fn handle_inner(
         }
         RoomRequest::ClearListener { room, action } => {
             let err = |message: &str| RoomEvent::Error {
+                edit: None,
                 press: None,
                 room: Some(room.clone()),
                 request: Some("clear_listener".into()),
@@ -4263,6 +4340,7 @@ async fn handle_inner(
         RoomRequest::Close { room } => {
             if !open(&room) {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4277,6 +4355,7 @@ async fn handle_inner(
                     .await?
             {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4289,6 +4368,7 @@ async fn handle_inner(
         RoomRequest::Post { room, to, data } => {
             if data.len() > MAX_NOTE {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4320,6 +4400,7 @@ async fn handle_inner(
             let grant = Start::now();
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: Some(press),
                     room: Some(room),
                     request: Some("talk_start".into()),
@@ -4336,6 +4417,7 @@ async fn handle_inner(
             let takeover = admin.and_then(|sig| signer_level(state, by, &room, "talk", &sig));
             if note.len() > MAX_NOTE {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: Some(press),
                     room: Some(room),
                     request: Some("talk_start".into()),
@@ -4415,6 +4497,7 @@ async fn handle_inner(
         RoomRequest::Kick { room, action } => {
             if !open(&room) {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4426,6 +4509,7 @@ async fn handle_inner(
             // now, for the members' devices to check too.
             let Some(level) = action_level(state, &room, &action, ActionKind::Kick) else {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4442,6 +4526,7 @@ async fn handle_inner(
             // only on those below.
             if db.signed_kick(&room, &action, history::now()).await? == Some(false) {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: Some(room),
                     request: Some("kick".into()),
@@ -4462,6 +4547,7 @@ async fn handle_inner(
             };
             let Some(watches) = watches else {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: Some(room),
                     request: Some("kick".into()),
@@ -4488,9 +4574,10 @@ async fn handle_inner(
             }
             nomination::publish(state, &room, history::now(), false).await?;
         }
-        RoomRequest::SetPolicy { room, policy } => {
+        RoomRequest::SetPolicy { room, policy, edit } => {
             if !open(&room) {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4500,6 +4587,7 @@ async fn handle_inner(
             }
             if policy.policy.len() > MAX_POLICY_BYTES {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4510,6 +4598,7 @@ async fn handle_inner(
             let _writing = state.room_locks.lock(&room).await;
             let Some((name, Some(mut current))) = db.channel_by_room(&room).await? else {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4519,6 +4608,7 @@ async fn handle_inner(
             };
             let Some(admins) = current.admins(None) else {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4539,6 +4629,7 @@ async fn handle_inner(
                 if stale {
                     let (_, limit) = channel_rules(&room, &Some(current.clone()));
                     send(RoomEvent::RulesOutdated {
+                        edit,
                         room: room.clone(),
                         state: current,
                         talk_limit: effective_limit(state, limit),
@@ -4546,6 +4637,7 @@ async fn handle_inner(
                     return Ok(());
                 }
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4556,6 +4648,7 @@ async fn handle_inner(
             let version = policy_version(&current);
             if rules.room != room {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4566,6 +4659,7 @@ async fn handle_inner(
             let reach = crate::db::reach_of(db.channel_is_local(&room).await?);
             if let Some(message) = unfit(&rules, &state.config.domain, reach) {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4578,6 +4672,7 @@ async fn handle_inner(
             // channel to another room changes it.
             if rules.private != name.is_none() {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4594,6 +4689,7 @@ async fn handle_inner(
                 // now, for the change to be made again on top of it.
                 let (_, limit) = channel_rules(&room, &Some(current.clone()));
                 send(RoomEvent::RulesOutdated {
+                    edit,
                     room: room.clone(),
                     state: current,
                     talk_limit: effective_limit(state, limit),
@@ -4602,6 +4698,7 @@ async fn handle_inner(
             }
             if bans_a_peer(&admins.roster.admins, &policy.by, before.as_ref(), &rules) {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: Some(room),
                     request: Some("ban".into()),
@@ -4617,7 +4714,7 @@ async fn handle_inner(
                 db.delete_welcome(&room).await?;
             }
             let ruled = current.clone();
-            channel_changed(state, &room, current);
+            channel_changed(state, &room, current, Some(edit));
             drop(publishing);
             // Due before any later due is acted on: each device fetches
             // the rules and staff list that hold now.
@@ -4641,11 +4738,13 @@ async fn handle_inner(
             drop_emptied(state, &room).await?;
         }
         RoomRequest::SetAdmins {
+            edit,
             room,
             roster,
             policy,
         } => {
             let err = |message: &str| RoomEvent::Error {
+                edit: None,
                 press: None,
                 room: None,
                 request: None,
@@ -4677,6 +4776,7 @@ async fn handle_inner(
                 // is what the channel has now, to make the change again.
                 let (_, limit) = channel_rules(&room, &Some(current.clone()));
                 send(RoomEvent::RulesOutdated {
+                    edit,
                     room: room.clone(),
                     state: current,
                     talk_limit: effective_limit(state, limit),
@@ -4727,7 +4827,7 @@ async fn handle_inner(
                 db.delete_welcome(&room).await?;
             }
             let ruled = current.clone();
-            channel_changed(state, &room, current);
+            channel_changed(state, &room, current, Some(edit));
             drop(publishing);
             // Due before any later due is acted on: each device fetches
             // the rules and staff list that hold now.
@@ -4753,6 +4853,7 @@ async fn handle_inner(
         RoomRequest::Watch { room, watch } => {
             if !open(&room) {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4767,6 +4868,7 @@ async fn handle_inner(
                         state.rooms.lock().listen(conn, &room, Some(watch));
                     } else {
                         send(RoomEvent::Error {
+                            edit: None,
                             press: None,
                             room: None,
                             request: None,
@@ -4775,6 +4877,7 @@ async fn handle_inner(
                     }
                 }
                 Err(message) => send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4792,6 +4895,7 @@ async fn handle_inner(
         RoomRequest::Seen { room, item } => {
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4800,6 +4904,7 @@ async fn handle_inner(
             }
             if item.data.len() > MAX_SEEN_ITEM {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4808,6 +4913,7 @@ async fn handle_inner(
             }
             if is_channel_room(db, &room).await? {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: Some(room),
                     request: Some("seen".into()),
@@ -4859,6 +4965,7 @@ async fn handle_inner(
         RoomRequest::Nudge { room, data, admin } => {
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4870,6 +4977,7 @@ async fn handle_inner(
             }
             if data.len() > MAX_NOTE {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4883,7 +4991,7 @@ async fn handle_inner(
                     .and_then(|sig| signer_level(state, by, &room, "nudge", &sig))
                     .is_none()
             {
-                return Ok(send(RoomEvent::Error {press:None,
+                return Ok(send(RoomEvent::Error {edit: None,press:None,
                     room: None,
                     request: None,
                     message:
@@ -4896,6 +5004,7 @@ async fn handle_inner(
                 .nudge(user_id, channel.then_some(room.as_str()))
             {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -4929,6 +5038,7 @@ async fn handle_inner(
             let answer = crate::handoffs::key_came(state, conn, who.user_id, &room, key).await?;
             if let Err(message) = answer {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: Some(room),
                     request: Some("history_key".into()),
@@ -4954,6 +5064,7 @@ async fn handle_inner(
                 crate::handoffs::bundle(state, conn, &room, due, part, parts, &data).await?;
             if let Err(message) = answer {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: Some(room),
                     request: Some("history_bundle".into()),
@@ -4964,6 +5075,7 @@ async fn handle_inner(
         RoomRequest::HistoryBundleBad { room, due } => {
             if let Err(message) = crate::handoffs::bad(state, conn, &room, due).await? {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: Some(room),
                     request: Some("history_bundle_bad".into()),
@@ -4982,6 +5094,7 @@ async fn handle_inner(
             // with itself, numbered, or with a refusal for its room.
             let refuse = |room: String, message: &str| {
                 send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: Some(room),
                     request: Some("message".into()),
@@ -5126,6 +5239,7 @@ async fn handle_inner(
         } => {
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -5134,6 +5248,7 @@ async fn handle_inner(
             }
             if !state.throttle.edit(user_id) {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -5174,6 +5289,7 @@ async fn handle_inner(
                 Some(owner) if by_admin || proves(&owner) => {}
                 Some(_) => {
                     return Ok(send(RoomEvent::Error {
+                        edit: None,
                         press: None,
                         room: None,
                         request: None,
@@ -5205,6 +5321,7 @@ async fn handle_inner(
             open: opens,
         } => {
             let err = |message: String| RoomEvent::Error {
+                edit: None,
                 press: None,
                 room: Some(room.clone()),
                 request: Some("move_channel".into()),
@@ -5428,10 +5545,11 @@ async fn handle_inner(
                     },
                 );
             }
-            channel_changed(state, &new_room, moved);
+            channel_changed(state, &new_room, moved, None);
         }
         RoomRequest::CloseChannel { room, request } => {
             let refused = || RoomEvent::Error {
+                edit: None,
                 press: None,
                 room: None,
                 request: Some("close_channel".into()),
@@ -5458,6 +5576,7 @@ async fn handle_inner(
         RoomRequest::SetRetention { room, retention } => {
             if !open(&room) {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -5466,6 +5585,7 @@ async fn handle_inner(
             }
             if !state.throttle.edit(user_id) {
                 return Ok(send(RoomEvent::Error {
+                    edit: None,
                     press: None,
                     room: None,
                     request: None,
@@ -5476,7 +5596,7 @@ async fn handle_inner(
             // before this change cannot put the old one back after it.
             let _writing = state.room_locks.lock(&room).await;
             if is_channel_room(db, &room).await? {
-                return Ok(send(RoomEvent::Error {press:None,
+                return Ok(send(RoomEvent::Error {edit: None,press:None,
                     room: None,
                     request: None,
                     message: "A channel's history setting is part of its rules, set by its Owners and Admins.".into(),
@@ -5508,6 +5628,7 @@ async fn person_window(
     };
     let Some(retention) = retention else {
         send(RoomEvent::Error {
+            edit: None,
             press: None,
             room: None,
             request: None,
@@ -5517,6 +5638,7 @@ async fn person_window(
     };
     if !state.throttle.history(user_id) {
         send(RoomEvent::Error {
+            edit: None,
             press: None,
             room: None,
             request: None,
@@ -5572,6 +5694,7 @@ async fn kept_out_since(
     let account = state.rooms.lock().account(conn);
     if db.joins_locked(&room).await? && !continuing(state, conn, user_id, &room).await? {
         return Ok(Some(RoomEvent::Error {
+            edit: None,
             press: None,
             room: Some(room),
             request: Some("open".into()),
@@ -6440,7 +6563,12 @@ fn signed_by(key: &[u8], challenge: &[u8], room: &str, action: &str, signature: 
 }
 
 /// Takes a channel's new state into use and tells the room.
-fn channel_changed(state: &AppState, room: &str, channel: ChannelState) {
+fn channel_changed(
+    state: &AppState,
+    room: &str,
+    channel: ChannelState,
+    edit: Option<hermod_proto::binding::Id>,
+) {
     let (admins, limit) = channel_rules(room, &Some(channel.clone()));
     let talk_limit = effective_limit(state, limit);
     let retention = state
@@ -6457,6 +6585,7 @@ fn channel_changed(state: &AppState, room: &str, channel: ChannelState) {
     rooms.broadcast_all(
         room,
         &RoomEvent::ChannelChanged {
+            edit,
             room: room.to_string(),
             state: channel,
             talk_limit,
@@ -6467,6 +6596,14 @@ fn channel_changed(state: &AppState, room: &str, channel: ChannelState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_interrupted_edit_reports_the_exact_submission_as_unconfirmed() {
+        let edit = hermod_proto::binding::Id::fresh();
+        let reply = turned_away(ReplyTo::Edit("room".into(), edit), "Disconnected.".into());
+        assert!(
+            matches!(reply,RoomEvent::Error{room:Some(room),request:Some(kind),edit:Some(id),..} if room=="room" && kind=="edit_unknown" && id==edit)
+        );
+    }
 
     #[test]
     fn room_numbers_never_wrap_on_a_live_connection() {

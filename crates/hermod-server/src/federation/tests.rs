@@ -2554,6 +2554,7 @@ async fn a_talk_request_refused_before_dispatch_identifies_the_room() {
     .await;
     let denial = event(&mut peer, 5).await;
     let RoomEvent::Error {
+        edit: None,
         press: Some(1),
         room: Some(id),
         request: Some(request),

@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Return the exact submission id on accepted, conflicting and refused channel edits. A failed federation dispatch reports an unconfirmed result for that edit.
+
 - Return the Owner-signed roster chain for public joins by name, including through federation. Listed private channels never disclose staff on lookup.
 
 - Sign the destination of every federation request and verify signed lookup answers against the request nonce. Enforce the same key pins and revocations for control records, requests and answers. Limit federation hosts to the account domain and its subdomains.
