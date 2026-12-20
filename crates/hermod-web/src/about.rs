@@ -120,7 +120,7 @@ async fn about(State(state): State<AppState>, jar: CookieJar) -> Response {
             // once the rules are built.
             section class="card" {
                 h2 { "Privacy" }
-                p { "Conversations are end-to-end encrypted: this server cannot hear or read them. " a href="/about/privacy" { "What this server can and cannot see" } "." }
+                p { "Staff can't read or hear your conversations. If someone reports a message, staff see what that person chose to send them. " a href="/about/privacy" { "What this server can and cannot see" } "." }
                 @if kept.terms.is_some() || kept.privacy_policy.is_some() {
                     ul {
                         @if kept.terms.is_some() {
@@ -181,8 +181,8 @@ async fn can_see(State(state): State<AppState>, jar: CookieJar) -> Response {
                     li { "Hear what anyone says or read what they write. Voice and text are end-to-end encrypted on the devices; the server only passes them on." }
                     li { "Learn anyone's password. Logging in uses OPAQUE: the server keeps a record that cannot be turned back into the password." }
                     li { "See anyone's contact list, profile or keys in the clear." }
-                    li { "Let its staff read or hear conversations. Staff see only what someone chooses to report to them." }
                 }
+                p { "Staff can't read or hear your conversations. If someone reports a message, staff see what that person chose to send them." }
             }
             section class="card" {
                 h2 { "It can see" }

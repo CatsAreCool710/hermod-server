@@ -2647,6 +2647,7 @@ async fn login(
         }
     };
     let mut welcome = vec![ServerMessage::Welcome {
+        report_times: state.config.reports.times(),
         name: account.username.clone(),
         address: format!("{}@{domain}", account.username),
         domain,

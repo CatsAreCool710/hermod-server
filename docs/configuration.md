@@ -370,7 +370,10 @@ from the apps.
 
 ## `[reports]`
 
-Reports are what people choose to show your Admins. See
+Staff can't read or hear your conversations. If someone reports a message, staff see what that person chose to send them.
+
+The server sends all four retention periods in the welcome message so
+the reporter can read them before sending. See
 [reports](accounts.md#reports). Every setting has a default, so the
 section can be left out.
 

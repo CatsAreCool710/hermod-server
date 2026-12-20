@@ -104,15 +104,7 @@ pub enum Withdrawn {
     Unknown,
 }
 
-/// How long reports are kept: `[reports]` in the configuration, in
-/// days.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReportTimes {
-    pub keep_days: u32,
-    pub open_days: u32,
-    pub summary_days: u32,
-    pub audit_days: u32,
-}
+pub use hermod_proto::report::ReportTimes;
 
 /// What a reporter's next report about the same person or channel
 /// holds, to add to their open one ([`Db::add_to_open_report`]).

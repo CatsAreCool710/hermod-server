@@ -274,6 +274,29 @@ async fn start() -> Server {
     .await
 }
 
+#[tokio::test]
+async fn report_review_and_cleanup_use_the_same_configured_retention() {
+    let reports = hermod_server::config::ReportsSection {
+        open_days: 13,
+        keep_days: 0,
+        summary_days: 77,
+        audit_days: 99,
+        ..Default::default()
+    };
+    let expected = reports.times();
+    let server = start_with(Config {
+        domain: "example.org".into(),
+        reports,
+        ..Config::default()
+    })
+    .await;
+    let (_connection, reply) = login_as(&server.url, "Kim", "kim-device").await;
+    let ServerMessage::Welcome { report_times, .. } = reply else {
+        panic!("expected welcome");
+    };
+    assert_eq!(report_times, expected);
+}
+
 async fn release(ws: &mut Ws) {
     send_room(
         ws,

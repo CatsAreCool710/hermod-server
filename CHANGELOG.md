@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Advertise the configured report retention periods on login, using the same settings as the database cleanup job.
+
 - Return the exact submission id on accepted, conflicting and refused channel edits. A failed federation dispatch reports an unconfirmed result for that edit.
 
 - Return the Owner-signed roster chain for public joins by name, including through federation. Listed private channels never disclose staff on lookup.
