@@ -1099,6 +1099,7 @@ impl Db {
         info: &crate::about::Info,
         owner: Option<(&str, &str)>,
         local: bool,
+        mail: Option<crate::email::SetupPolicy>,
     ) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
         use crate::settings::{ACCENT, ACCENT_DARK, DESCRIPTION, NAME};
         info.check().map_err(anyhow::Error::msg)?;
@@ -1136,6 +1137,18 @@ impl Db {
             .fetch_one(&mut *tx)
             .await?;
             anyhow::ensure!(staff, "The contact account must be on the server's staff.");
+        }
+        if let Some(mail) = mail {
+            sqlx::query(
+                "UPDATE email_settings SET required=?, reset=CASE WHEN ? THEN NULL ELSE reset END",
+            )
+            .bind(mail.require)
+            .bind(mail.reset.is_some())
+            .execute(&mut *tx)
+            .await?;
+            if mail.reset == Some(false) {
+                Self::cancel_email_resets(&mut tx).await?;
+            }
         }
         let about = serde_json::to_string(info)?;
         for (key, value) in [
@@ -3832,13 +3845,27 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            db.stage_setup(&settings, &info, Some(("Kim", &new_secret())), false)
-                .await
-                .is_err()
+            db.stage_setup(
+                &settings,
+                &info,
+                Some(("Kim", &new_secret())),
+                false,
+                Some(crate::email::SetupPolicy {
+                    require: true,
+                    reset: Some(false)
+                })
+            )
+            .await
+            .is_err()
         );
         assert!(db.find_user("Kim").await?.is_none());
         assert!(db.setting("server_name").await?.is_none());
         assert!(db.opaque_key_fingerprint().await?.is_none());
+        assert!(
+            !db.email_policy(&crate::email::Settings::default())
+                .await?
+                .require
+        );
         assert_eq!(db.signup_mode().await?, hermod_proto::SignupMode::Closed);
         Ok(())
     }

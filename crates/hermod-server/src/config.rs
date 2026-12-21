@@ -1002,20 +1002,25 @@ impl FileConfig {
 
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let mut config: FileConfig = toml::from_str(text).map_err(|e| {
-            if text.contains("[email]") {
-                // Do not include the parser's source snippet or values.
-                let start = e.span().map_or(0, |s| s.start.min(text.len()));
-                let line = text.as_bytes()[..start]
-                    .iter()
-                    .filter(|&&b| b == b'\n')
-                    .count()
-                    + 1;
-                anyhow::anyhow!(
-                    "Invalid configuration at line {line}. Check the setting and its type."
-                )
-            } else {
-                anyhow::Error::from(e)
+            // TOML accepts dotted and quoted keys as well as table headers.
+            // Never print a source snippet or a rejected value.
+            let start = e.span().map_or(0, |s| s.start.min(text.len()));
+            let line = text.as_bytes()[..start]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()
+                + 1;
+            // Point out a misspelled bare key without quoting its assignment.
+            if e.message().starts_with("unknown field ")
+                && let Some(key) = e.span().and_then(|span| text.get(span))
+                && (1..=64).contains(&key.len())
+                && key
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            {
+                return anyhow::anyhow!("Unknown setting `{key}` at line {line}.");
             }
+            anyhow::anyhow!("Invalid configuration at line {line}. Check the setting and its type.")
         })?;
         config.email.validate()?;
         config.server.domain = hermod_proto::validate_domain(&config.server.domain)

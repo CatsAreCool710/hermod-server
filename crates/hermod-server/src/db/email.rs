@@ -161,6 +161,24 @@ impl Db {
         policy(&mut *self.pool.acquire().await?, settings).await
     }
 
+    pub(super) async fn cancel_email_resets(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM email_resets")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM email_challenges WHERE purpose='reset'")
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn has_email_addresses(&self) -> anyhow::Result<bool> {
+        Ok(
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE mailbox IS NOT NULL)")
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
     pub async fn change_email_policy(
         &self,
         settings: &Settings,
@@ -187,12 +205,7 @@ impl Db {
             .bind(change.require).bind(change.password_reset).bind(change.wait_seconds).bind(change.accounts_per_address)
             .execute(&mut *tx).await?;
         if change.password_reset == Some(false) {
-            sqlx::query("DELETE FROM email_resets")
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM email_challenges WHERE purpose='reset'")
-                .execute(&mut *tx)
-                .await?;
+            Self::cancel_email_resets(&mut tx).await?;
         }
         if let Some(text) = change.rules {
             let text = text.trim();

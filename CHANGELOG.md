@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Configure email delivery, sign-up verification and password reset through setup or an answers file. Setup can send a test message on request. Startup and `config check` require a service-owned SMTP password file with mode 0600 on Unix.
+
 - Read the selected database before choosing defaults and Owners. Validate the complete setup during dry runs and publish the configuration with one transaction for Owner and settings.
 
 - Share startup checks with `config check`. Report one verdict, reject unreadable block lists and retain the last good list on reload. Warn when QUIC must fall back to the WebSocket.

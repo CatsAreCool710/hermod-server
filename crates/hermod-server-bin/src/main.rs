@@ -461,6 +461,17 @@ enum Verification {
     Off,
 }
 
+async fn test_email(settings: &hermod_server::email::Settings) -> anyhow::Result<()> {
+    let mail = hermod_server::email::Mailer::open(settings)?.context("Email sending is off.")?;
+    let address = read_recipient()?;
+    let status = mail
+        .test(address.expose_secret(), "127.0.0.1")
+        .await
+        .map_err(anyhow::Error::msg)?;
+    say!("Test email sent. {status}.");
+    Ok(())
+}
+
 fn read_recipient() -> anyhow::Result<SecretString> {
     if std::io::stdin().is_terminal() {
         return Ok(rpassword::prompt_password("Test email address: ")?.into());
@@ -482,6 +493,11 @@ async fn main() -> anyhow::Result<()> {
                 .any(|pair| pair[0] == "email" && pair[1] == "test")
         {
             eprintln!("Run email test without an address. Enter it at the prompt.");
+            std::process::exit(2);
+        }
+        if err.use_stderr() && std::env::args_os().any(|arg| arg == "setup") {
+            // A rejected positional argument may be a password.
+            eprintln!("Invalid setup arguments. Run setup --help. Enter the SMTP password at the hidden prompt.");
             std::process::exit(2);
         }
         err.exit()
@@ -532,16 +548,7 @@ async fn main() -> anyhow::Result<()> {
             channel_command(cmd, &open_db(&args.config).await?, &domain).await
         }
         Command::Email(EmailCommand::Test) => {
-            let settings = FileConfig::load(&args.config)?.email;
-            let mail =
-                hermod_server::email::Mailer::open(&settings)?.context("Email sending is off.")?;
-            let address = read_recipient()?;
-            let status = mail
-                .test(address.expose_secret(), "127.0.0.1")
-                .await
-                .map_err(anyhow::Error::msg)?;
-            say!("Test email sent. {status}.");
-            Ok(())
+            test_email(&FileConfig::load(&args.config)?.email).await
         }
         Command::Rules(RulesCommand::Set { file }) => {
             let rules = std::fs::read_to_string(file).context("Could not read the rules file.")?;

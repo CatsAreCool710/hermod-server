@@ -98,6 +98,10 @@ palette = { version = "0.7.7", default-features = false, features = ["std"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "webp"] }
 hdrhistogram = { version = "7", default-features = false, optional = true }
 
+[target."cfg(unix)".dependencies]
+# Check private mail files against the effective service account.
+rustix = { version = "1", features = ["process"] }
+
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["test-util"] }
 hermod-e2ee = { path = "../../protocol/crates/hermod-e2ee" }

@@ -1,8 +1,8 @@
 //! `hermod-server setup`: a guided first setup that can be run again.
 //!
-//! It changes only Hermod's own things: the config file, the server's
-//! settings and information in the database, and, on a first setup, the
-//! Owner account. It never writes an nginx site, runs certbot, starts or
+//! Setup can write the config, private mail files, settings and server
+//! information in the database, and the first Owner account. It can
+//! send a requested test message. It never writes an nginx site, runs certbot, starts or
 //! enables a service, or opens a firewall: it ends with those as commands
 //! for the operator to run.
 //!
@@ -18,7 +18,7 @@
 //!
 //! The steps, in order:
 //! 1. checks, 2. domain, 3. where apps connect, 4. web pages,
-//! 5. sign-ups, 6. federation, 7. email (see [`email_step`]),
+//! 5. sign-ups, 6. federation, 7. email (see [`mail`]),
 //! 8. database backup, 9. how the server presents itself, 10. review and write,
 //! 11. the Owner account, 12. what is left to do.
 
@@ -39,6 +39,8 @@ use serde::Deserialize;
 use toml_edit::{DocumentMut, Item, Table, value};
 
 use crate::output;
+
+mod mail;
 
 /// The setup command's options.
 #[derive(clap::Args)]
@@ -65,7 +67,7 @@ pub struct Answers {
     signups: Option<SignupMode>,
     federation: Option<bool>,
     quic: Option<QuicAnswers>,
-    // Step 7: an [email] table goes here with email verification.
+    email: Option<mail::Answers>,
     database: Option<DatabaseAnswers>,
     about: Option<AboutAnswers>,
     owner: Option<OwnerAnswers>,
@@ -111,8 +113,9 @@ struct OwnerAnswers {
 }
 
 /// Everything setup decided: what the config and the database will hold.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct Plan {
+    mail: mail::Plan,
     domain: String,
     websocket_url: Option<String>,
     quic: bool,
@@ -179,6 +182,7 @@ async fn current(path: &Path, answers: Option<&Answers>) -> anyhow::Result<Curre
         None => None,
     };
     let mut plan = Plan {
+        mail: mail::Plan::default(),
         domain: String::new(),
         websocket_url: None,
         quic: true,
@@ -204,6 +208,8 @@ async fn current(path: &Path, answers: Option<&Answers>) -> anyhow::Result<Curre
         contact_account: None,
     };
     if let Some(f) = &file {
+        plan.mail.settings = f.email.clone();
+        plan.mail.reset = f.email.password_reset;
         plan.domain = f.server.domain.clone();
         plan.websocket_url = f.server.websocket_url.clone();
         plan.quic = f.quic.enabled;
@@ -237,6 +243,9 @@ async fn current(path: &Path, answers: Option<&Answers>) -> anyhow::Result<Curre
     let mut info = Info::default();
     if let Some(db) = existing_db(&placed(path, &plan.database)).await? {
         plan.signups = db.signup_mode().await?;
+        let policy = db.email_policy(&plan.mail.settings).await?;
+        plan.mail.require = policy.require;
+        plan.mail.reset = policy.password_reset;
         let runtime = match &file {
             Some(f) => f.runtime(),
             None => hermod_server::Config::default(),
@@ -440,7 +449,7 @@ fn ask_all(now: &Plan) -> anyhow::Result<Plan> {
         now.federation,
     )?;
 
-    email_step()?;
+    plan.mail.ask()?;
 
     say!();
     say!("Step 8: Database backup.");
@@ -517,20 +526,13 @@ fn ask_all(now: &Plan) -> anyhow::Result<Plan> {
     Ok(plan)
 }
 
-/// Step 7, email. Email verification is being built separately: when it
-/// lands, this asks for the SMTP host, port, TLS mode, user name and
-/// password (at a hidden prompt, written to its own file, never to the
-/// config or the screen), whether sign-ups need a verified address and
-/// password reset by email, and offers to send a test email. `Answers`
-/// gains an `[email]` table to match.
-fn email_step() -> anyhow::Result<()> {
-    Ok(())
-}
-
 /// The plan an answers file gives, over what is there now.
 fn from_answers(now: &Plan, a: Answers) -> anyhow::Result<Plan> {
     let mut plan = now.clone();
     let none_if_empty = |s: String| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Some(mail) = a.email {
+        plan.mail.apply(mail)?;
+    }
     if let Some(d) = a.domain {
         plan.domain = hermod_proto::validate_domain(&d).map_err(anyhow::Error::msg)?;
     }
@@ -673,6 +675,7 @@ fn config_text(now: Option<&str>, plan: &Plan) -> anyhow::Result<String> {
     set_str(&mut doc, "quic", "key", plan.quic_key.as_deref());
     set_bool(&mut doc, "web", "enabled", plan.web, true);
     set_bool(&mut doc, "federation", "enabled", plan.federation, false);
+    plan.mail.write(&mut doc)?;
     set_str(&mut doc, "database", "path", Some(&plan.database));
     set_bool(
         &mut doc,
@@ -722,6 +725,10 @@ fn review(plan: &Plan) -> Vec<String> {
             hermod_server::web_api::describe_signups(plan.signups)
         ),
         format!("Federation: {}", on(plan.federation)),
+        format!("Email delivery: {}", on(plan.mail.settings.enabled)),
+        format!("Verified email required: {}", on(plan.mail.require)),
+        format!("Password reset by email: {}", on(plan.mail.reset)),
+        format!("Send a test email: {}", on(plan.mail.send_test)),
         format!("Database: {}", plan.database),
         format!(
             "Copy before a database update: {}",
@@ -799,32 +806,32 @@ fn like_folder(_path: &Path, _mode: u32, _owner_too: bool) -> anyhow::Result<()>
     Ok(())
 }
 
-/// The packaged service account owns the data directory. A privileged
-/// installer cannot tell which inputs that account will be able to open.
-/// Pass the proposed file on stdin rather than putting its text in argv.
-async fn check_as_service(path: &Path, text: &str) -> anyhow::Result<()> {
-    let config = FileConfig::at_path(text, path)?;
+/// A privileged installer checks the files and sends any requested
+/// test message with the permissions of the account that will run Hermod.
+#[cfg(unix)]
+fn service_command(
+    path: &Path,
+    service: mail::Service,
+) -> anyhow::Result<Option<std::process::Command>> {
+    use std::os::unix::process::CommandExt;
+    if service.uid == rustix::process::geteuid().as_raw() {
+        return Ok(None);
+    }
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.arg("--config")
+        .arg(path)
+        .uid(service.uid)
+        .gid(service.gid);
+    Ok(Some(cmd))
+}
+
+async fn check_as_service(path: &Path, text: &str, _service: mail::Service) -> anyhow::Result<()> {
     #[cfg(unix)]
-    if rustix::process::geteuid().is_root() && crate::not_root().is_err() {
+    if let Some(mut command) = service_command(path, _service)? {
         use std::io::Write;
-        use std::os::unix::process::CommandExt;
-        use std::process::{Command, Stdio};
-        let parent = config
-            .database
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let st = rustix::fs::stat(parent)?;
-        if st.st_uid == 0 {
-            bail!("The database folder must belong to the service user. Check the database path.");
-        }
-        let mut child = Command::new(std::env::current_exe()?)
-            .arg("--config")
-            .arg(path)
+        use std::process::Stdio;
+        let mut child = command
             .args(["config", "check", "--proposed"])
-            .uid(st.st_uid)
-            .gid(st.st_gid)
             .stdin(Stdio::piped())
             .spawn()?;
         let sent = child
@@ -837,7 +844,21 @@ async fn check_as_service(path: &Path, text: &str) -> anyhow::Result<()> {
         anyhow::ensure!(status.success(), "Config check failed as the service user.");
         return Ok(());
     }
-    crate::check_config(config, path).await
+    crate::check_config(FileConfig::at_path(text, path)?, path).await
+}
+
+async fn send_test(
+    _path: &Path,
+    settings: &hermod_server::email::Settings,
+    _service: mail::Service,
+) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if let Some(mut command) = service_command(_path, _service)? {
+        let status = command.args(["email", "test"]).status()?;
+        anyhow::ensure!(status.success(), "Test email failed.");
+        return Ok(());
+    }
+    crate::test_email(settings).await
 }
 
 // --- the command ---------------------------------------------------------------
@@ -850,7 +871,7 @@ pub async fn run(args: SetupArgs, path: &Path) -> anyhow::Result<()> {
         );
     }
     say!(
-        "Hermod server setup. It changes only Hermod's own files: the config file, the database, and the Owner account. It runs no other command."
+        "Hermod server setup changes the config, private mail files, database and Owner account. It does not start the service."
     );
     say!();
     say!("Step 1: Checks.");
@@ -905,6 +926,18 @@ pub async fn run(args: SetupArgs, path: &Path) -> anyhow::Result<()> {
         None => (ask_all(&now.plan)?, None),
     };
     let new_text = config_text(now.text.as_deref(), &plan)?;
+    let file = FileConfig::at_path(&new_text, path)?;
+    let service = mail::Service::for_database(&file.database.path)?;
+    let mut keep_key = now.plan.mail.settings.enabled;
+    if file.email.enabled
+        && !keep_key
+        && let Some(db) = existing_db(&file.database.path).await?
+    {
+        keep_key = db.has_email_addresses().await?;
+        db.close().await;
+    }
+    let inputs =
+        mail::Inputs::prepare(&plan.mail, path, &file, interactive, keep_key, service.uid)?;
 
     say!();
     say!("Step 10: Review.");
@@ -951,7 +984,6 @@ pub async fn run(args: SetupArgs, path: &Path) -> anyhow::Result<()> {
         ..now.info.clone()
     };
     info.check().map_err(anyhow::Error::msg)?;
-    let file = FileConfig::at_path(&new_text, path)?;
     let runtime = file.runtime();
     let update = SettingsChange {
         name: Some(plan.name.clone().unwrap_or_default()),
@@ -985,9 +1017,21 @@ pub async fn run(args: SetupArgs, path: &Path) -> anyhow::Result<()> {
     if let Some(db) = target {
         db.close().await;
     }
-    say!("Checking the proposed config:");
-    check_as_service(path, &new_text).await?;
     if args.dry_run {
+        // A dry run validates proposed mail inputs in memory. The
+        // other startup checks still run as the service account.
+        if inputs.pending() {
+            let mut preview: DocumentMut = new_text
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Invalid proposed config"))?;
+            set_bool(&mut preview, "email", "enabled", false, false);
+            check_as_service(path, &preview.to_string(), service).await?;
+            say!(
+                "Mail settings checked in memory. Setup will check the private files as the service user after creation."
+            );
+        } else {
+            check_as_service(path, &new_text, service).await?;
+        }
         say!();
         say!("Dry run: nothing was written.");
         if owner_needed {
@@ -1006,6 +1050,13 @@ pub async fn run(args: SetupArgs, path: &Path) -> anyhow::Result<()> {
     } else {
         None
     };
+    let installed = inputs.install(&file.email, service)?;
+    say!("Checking the proposed config:");
+    check_as_service(path, &new_text, service).await?;
+    if plan.mail.send_test {
+        let target = staged.as_ref().map_or(path, |file| file.path());
+        send_test(target, &file.email, service).await?;
+    }
     // Reserve a new file exclusively. Only this invocation's uncommitted
     // file is removed if setup fails. Never remove an existing database.
     let fresh = if db_path.try_exists()? {
@@ -1035,6 +1086,7 @@ pub async fn run(args: SetupArgs, path: &Path) -> anyhow::Result<()> {
                 &info,
                 owner.as_ref().map(|(n, p)| (n.as_str(), p.expose_secret())),
                 runtime.federation.new_accounts == config::NewAccounts::Local,
+                plan.mail.policy(),
             )
             .await?;
         let backup = publish_config(path, now.text.as_deref(), staged)?;
@@ -1059,6 +1111,7 @@ pub async fn run(args: SetupArgs, path: &Path) -> anyhow::Result<()> {
     result.context(
         "Setup was not completed. Check the error and rerun setup before starting the service.",
     )?;
+    installed.commit()?;
     if let Some(fresh) = fresh {
         fresh.keep()?;
     }
@@ -1186,6 +1239,7 @@ mod tests {
 
     fn plan() -> Plan {
         Plan {
+            mail: mail::Plan::default(),
             domain: "example.org".into(),
             websocket_url: None,
             quic: true,

@@ -28,9 +28,9 @@ pub const INVALID: &str = "Enter a valid email address.";
 pub const LIMITED: &str = "Too many codes. Wait before trying again.";
 pub const NOT_READY: &str = "Email is not set up on this server.";
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Mode {
+pub enum Mode {
     #[default]
     Starttls,
     Tls,
@@ -46,16 +46,25 @@ pub struct Settings {
         Zeroizing<Vec<u8>>,
     )>,
     pub enabled: bool,
-    host: String,
-    port: u16,
-    tls: Mode,
-    username: String,
-    password_file: PathBuf,
-    key_file: PathBuf,
-    from: String,
+    pub host: String,
+    pub port: u16,
+    pub tls: Mode,
+    pub username: String,
+    pub password_file: PathBuf,
+    pub key_file: PathBuf,
+    pub from: String,
     pub accounts_per_address: u32,
     pub password_reset: bool,
     pub wait_seconds: u32,
+}
+
+/// Changes made together with the rest of server setup. An explicit
+/// reset choice replaces any previous database override with the file's
+/// setting. An omitted choice leaves the override alone.
+#[derive(Clone, Copy)]
+pub struct SetupPolicy {
+    pub require: bool,
+    pub reset: Option<bool>,
 }
 
 impl Default for Settings {
@@ -125,15 +134,59 @@ impl Settings {
     }
 }
 
-fn secret(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-    let f = std::fs::File::open(path).context("Cannot open an email secret file")?;
+#[cfg(any(unix, test))]
+fn check_permissions(owner: u32, mode: u32, service: u32, password: bool) -> anyhow::Result<()> {
+    let kind = if password {
+        "SMTP password"
+    } else {
+        "email key"
+    };
+    ensure!(
+        owner == service,
+        "The {kind} file must be owned by the service user."
+    );
+    let permissions = mode & 0o7777;
+    if password {
+        ensure!(
+            permissions == 0o600,
+            "The SMTP password file must be private to the service user (mode 0600)."
+        );
+    } else {
+        ensure!(
+            matches!(permissions, 0o400 | 0o600),
+            "The email key file must be private to the service user."
+        );
+    }
+    Ok(())
+}
+
+fn current_uid() -> u32 {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        ensure!(
-            f.metadata()?.permissions().mode() & 0o077 == 0,
-            "An email secret file must be private to the server user."
-        );
+        rustix::process::geteuid().as_raw()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+fn secret(path: &Path, password: bool, _uid: u32) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let description = if password {
+        "Cannot open the SMTP password file. Check the service user and mode 0600."
+    } else {
+        "Cannot open the private email key file."
+    };
+    let f = std::fs::File::open(path).context(description)?;
+    let metadata = f.metadata()?;
+    ensure!(
+        metadata.is_file(),
+        "An email secret must be a regular file."
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        check_permissions(metadata.uid(), metadata.mode(), _uid, password)?;
     }
     use std::io::Read;
     let mut bytes = Zeroizing::new(Vec::new());
@@ -143,6 +196,18 @@ fn secret(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
         "Invalid email secret file length."
     );
     Ok(bytes)
+}
+
+/// Read a private provisioning file as the operator running setup.
+pub fn password_input(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    secret(path, true, current_uid()).map_err(|_| anyhow::anyhow!(
+        "Check password_source. Use a private, nonempty file owned by the account running setup with mode 0600."
+    ))
+}
+
+/// A new address key is needed once, before first enabling email.
+pub fn new_address_key() -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(rand::random::<[u8; 32]>().to_vec())
 }
 
 type Keyed = Hmac<Sha256>;
@@ -247,21 +312,61 @@ impl Mailer {
     }
 
     fn prepare(settings: &Settings) -> anyhow::Result<Option<PreparedMail>> {
+        Self::prepare_inputs(settings, None, None, current_uid())
+    }
+
+    /// Validate a proposed first setup in memory. Existing files must
+    /// belong to the service user even if setup is being run by root.
+    /// The actual files are checked again as that user before publication.
+    pub fn check_setup(
+        settings: &Settings,
+        password: Option<&[u8]>,
+        key: Option<&[u8]>,
+        service_uid: u32,
+    ) -> anyhow::Result<()> {
+        if let Some(bytes) = password
+            && settings.password_file.try_exists()?
+        {
+            let stored = secret(&settings.password_file, true, service_uid)?;
+            ensure!(
+                stored.as_slice() == bytes,
+                "Choose a new password_file path to replace an existing SMTP password."
+            );
+        }
+        Self::prepare_inputs(settings, password, key, service_uid).map(drop)
+    }
+
+    fn prepare_inputs(
+        settings: &Settings,
+        new_password: Option<&[u8]>,
+        new_key: Option<&[u8]>,
+        service_uid: u32,
+    ) -> anyhow::Result<Option<PreparedMail>> {
         settings.validate()?;
         if !settings.enabled {
             return Ok(None);
         }
-        let key = secret(&settings.key_file)?;
+        let key = match new_key {
+            Some(bytes) => Zeroizing::new(bytes.to_vec()),
+            None => secret(&settings.key_file, false, service_uid)?,
+        };
         ensure!(
             key.len() == 32,
             "The email key must be exactly 32 random bytes."
         );
-        let password = secret(&settings.password_file)?;
+        let password = match new_password {
+            Some(bytes) => Zeroizing::new(bytes.to_vec()),
+            None => secret(&settings.password_file, true, service_uid)?,
+        };
+        ensure!(password.len() <= 8192, "Invalid SMTP password file length.");
         let password = std::str::from_utf8(&password)
             .ok()
             .context("Invalid SMTP password file")?
             .trim_end_matches(['\r', '\n']);
-        ensure!(!password.is_empty(), "Empty SMTP password file");
+        ensure!(
+            !password.is_empty() && !password.contains(['\r', '\n', '\0']),
+            "The SMTP password must be one nonempty line."
+        );
         let parameters = TlsParameters::new(settings.host.clone())
             .ok()
             .context("SMTP certificate verifier is unavailable")?;
@@ -411,6 +516,16 @@ impl Mailer {
 mod tests {
     use super::*;
     use lettre::transport::stub::AsyncStubTransport;
+
+    #[test]
+    fn smtp_password_requires_the_service_owner_and_exactly_0600() {
+        assert!(check_permissions(10, 0o100600, 10, true).is_ok());
+        assert!(check_permissions(11, 0o100600, 10, true).is_err());
+        for mode in [0o400, 0o640, 0o644, 0o700, 0o1600, 0o2600, 0o4600] {
+            assert!(check_permissions(10, mode, 10, true).is_err());
+        }
+        assert!(check_permissions(10, 0o400, 10, false).is_ok());
+    }
 
     #[tokio::test]
     async fn only_domains_fold_and_the_queue_does_not_block_on_delivery() {

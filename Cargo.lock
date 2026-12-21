@@ -2459,6 +2459,7 @@ dependencies = [
  "rand 0.10.5",
  "rcgen",
  "reqwest",
+ "rustix",
  "rustls",
  "rustls-platform-verifier",
  "scopeguard",

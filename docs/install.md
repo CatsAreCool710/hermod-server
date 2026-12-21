@@ -23,10 +23,10 @@ numbered: type the number. For an optional answer, Enter keeps what is
 there and `-` takes it away. Every question has a section in
 [Configuration](configuration.md).
 
-Setup changes only Hermod's own things: the config file, the server's
-settings in the database, and, on a first setup, the Owner account. It
-never writes an nginx site, runs certbot, starts or enables the service,
-or changes the firewall: it ends with those as commands for you to run.
+Setup can write the config file, private email files, server settings
+and the first Owner account. It can also send a test email if you ask.
+It leaves nginx, certificates, service startup and firewall changes
+to you and prints the commands at the end.
 
 Run it again whenever you like: it loads the current config file and the
 database's settings as its defaults, so running setup again is how you
@@ -50,7 +50,12 @@ The steps:
 5. **Sign-ups**: 1, Admins only; 2, anyone, once an Admin approves; or
    3, anyone.
 6. **Federation**: on or off.
-7. **Email**: comes with email verification.
+7. **Email.** Choose whether to enable delivery. Enter the SMTP host,
+   port, TLS mode, login, sender and paths for the private files.
+   Choose whether to require verification at sign-up and allow password
+   reset by email. You can request a test message. For a new password
+   file, enter the password twice at hidden prompts before review.
+   See [Email delivery](configuration.md#email-delivery).
 8. **Database backup** asks whether to copy it before an update.
 9. **How the server presents itself**: its name, description, accent
    colors, languages, location, and an optional contact. See
@@ -77,9 +82,9 @@ theirs, as the packages set them.
 sudo hermod-server setup --answers answers.toml
 ```
 
-answers every question from a TOML file, for automated installs. What it
-leaves out keeps what is there now. Passwords come from a file or the
-environment, never the command line, and a `password` key is refused:
+Setup reads the answers from a TOML file. Omitted settings keep
+their current values. Use a file or environment variable for the
+Owner password. Setup refuses inline passwords and password arguments.
 
 ```toml
 domain = "example.org"
@@ -116,6 +121,43 @@ password_file = "/root/kim-password"            # its first line
 `[owner]` is needed on a first setup, and ignored when the server has an
 Owner. An unknown key is an error, so a typo is caught.
 
+To enable email during setup, add a section like this to the answers.
+
+```toml
+[email]
+enabled = true
+host = "smtp.example.org"
+port = 587
+tls = "starttls"
+username = "hermod@example.org"
+from = "Hermod <hermod@example.org>"
+password_file = "smtp-password"
+key_file = "email-key"
+password_source = "/root/hermod-smtp-input"
+require = true
+password_reset = false
+send_test = false
+```
+
+The optional `password_source` points to one private input file owned by
+the account running setup, mode 0600. A relative source path starts in
+the current working directory. Setup copies the password to a new
+`password_file` and leaves the source alone. Omit the source if you
+already installed the password file. Both destination paths are
+relative to the config file unless absolute. Setup keeps existing files.
+Choose an unused password file name to change the password.
+
+`require` sets the verification rule in the database. An explicit
+`password_reset` updates the config and clears any database override.
+Turning delivery off in setup disables both policies. Turning off reset
+cancels pending resets.
+
+`send_test = true` requests one delivery for this run. After checking
+the proposed config, setup reads the recipient at a hidden prompt or
+from one line on standard input. It never saves the recipient. Test
+delivery happens before the database transaction. A failed test stops
+setup. A later failure cannot recall a message already sent.
+
 Stop the service before setup. A dry run also validates Owner input
 and checks any staff contact against the chosen database or proposed
 Owner. Setup writes the Owner and settings in one transaction. It
@@ -130,8 +172,11 @@ service. Keep the dated backup until you have checked the result.
 sudo hermod-server setup --dry-run
 ```
 
-asks the questions, or reads `--answers`, shows the review and what would
-change, and writes nothing: "Dry run: nothing was written."
+A dry run asks the questions or reads `--answers` and shows the review.
+It validates proposed email files in memory, writes nothing and sends
+no email, even with `send_test = true`. A real run checks the installed
+files as the service user before publishing the config. If setup fails,
+it removes the private files it created during that run.
 
 ## What you need
 

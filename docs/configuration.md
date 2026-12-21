@@ -925,7 +925,20 @@ key = "/etc/hermod/tls/privkey.pem"
 
 ## Email delivery
 
-Mail and password reset start off. To enable mail, configure the relay on the host and restart the server. Save the SMTP password as text in its own file. Generate a separate file of exactly 32 random bytes for the address and code HMAC key. Restrict both files to the server user. Keep the key stable and backed up separately from the database. Losing it prevents existing addresses from matching.
+Email delivery and password reset start off. Stop the service and run
+[setup](install.md#answers-from-a-file) to configure them, or prepare
+the following settings and files yourself. The SMTP login and sender
+belong in the config. Save the SMTP password as one line of text in its
+own file. The key for address and code matching needs a separate file
+of exactly 32 random bytes. Setup creates this key once. Back it up
+separately from the database and restore the same key if it goes
+missing. Changing it prevents existing addresses from matching.
+
+On Unix the service user must own both files. The password file must
+have mode 0600. The key file can have mode 0400 or 0600. Setup creates
+both with mode 0600. With email enabled, `config check` and startup
+reject an incorrect owner or mode. Run `sudo -u hermod hermod-server
+config check` while the service is stopped, then start the service.
 
 ```toml
 [email]

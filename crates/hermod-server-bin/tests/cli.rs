@@ -1070,12 +1070,34 @@ fn config_check_checks_both_private_mail_files_and_redacts_invalid_values() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        for mode in [0o400, 0o640, 0o644, 0o700, 0o1600] {
+            std::fs::set_permissions(&password, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(fails(&config, &check).contains("0600"));
+        }
+        std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if rustix::process::geteuid().is_root() {
+            use rustix::fs::{Uid, chown};
+            chown(&password, Some(Uid::from_raw(1)), None).unwrap();
+            assert!(fails(&config, &check).contains("service user"));
+            chown(&password, Some(rustix::process::geteuid()), None).unwrap();
+        }
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(fails(&config, &check).contains("private"));
     }
     std::fs::write(&config, format!("{base}{mail}port='private-marker'\n")).unwrap();
     let error = fails(&config, &check);
     assert!(error.contains("line") && !error.contains("private-marker"));
+    std::fs::write(&config, format!("{base}bnid='private-marker'\n")).unwrap();
+    let error = fails(&config, &check);
+    assert!(error.contains("bnid") && error.contains("line") && !error.contains("private-marker"));
+    for invalid in [
+        "[ email ]\npassword = 'private-marker'\n",
+        "email.password = 'private-marker'\n",
+    ] {
+        std::fs::write(&config, format!("{invalid}{base}")).unwrap();
+        let error = fails(&config, &check);
+        assert!(error.contains("line") && !error.contains("private-marker"));
+    }
 }
 
 /// `config check` reads the keys out of the database. Where it cannot,
@@ -1918,6 +1940,178 @@ fn setup_validates_the_final_database_and_never_applies_only_part_of_an_answer()
             out.contains(&format!("Name: {name}"))
                 && out.contains(&format!("Owner already ({owner})"))
         );
+    }
+}
+
+#[test]
+fn setup_email_previews_provisions_and_keeps_the_private_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let config = root.join("hermod.toml");
+    let source = root.join("input");
+    let password = root.join("smtp-password");
+    let key = root.join("email-key");
+    let marker = b"test-only mail fixture";
+    std::fs::write(&source, marker).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let answers = setup_answers(root, "");
+    let base = std::fs::read_to_string(&answers).unwrap();
+    let relay = format!(
+        r#"
+[email]
+enabled=true
+host="mail.example.net"
+port=465
+tls="tls"
+username="sender@example.org"
+from="Hermod <sender@example.org>"
+require=true
+password_reset=true
+password_source={:?}
+"#,
+        source.display().to_string()
+    );
+    let args = ["setup", "--answers", answers.to_str().unwrap()];
+    let call = |dry: bool| {
+        let mut cmd = args.to_vec();
+        if dry {
+            cmd.push("--dry-run");
+        }
+        let out = run(&config, &cmd, None);
+        for stream in [&out.stdout, &out.stderr] {
+            assert!(!stream.windows(marker.len()).any(|w| w == marker));
+        }
+        out
+    };
+    std::fs::write(&answers, format!("{base}{relay}send_test=true\n")).unwrap();
+    let dry = call(true);
+    assert!(dry.status.success());
+    let review = String::from_utf8(dry.stdout).unwrap();
+    assert!(review.contains("Verified email required: on"));
+    assert!(review.contains("Password reset by email: on"));
+    assert!(!config.exists() && !key.exists() && !password.exists());
+    assert!(!root.join("hermod.db").exists());
+    std::fs::write(&answers, format!("{base}{relay}")).unwrap();
+    assert!(call(false).status.success());
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(!text.as_bytes().windows(marker.len()).any(|w| w == marker));
+    assert!(!text.contains("password_source"));
+    let parsed = hermod_server::config::FileConfig::load(&config).unwrap();
+    assert!(parsed.email.enabled && parsed.email.password_reset);
+    let doc = toml::from_str::<toml::Table>(&text).unwrap();
+    for (name, value) in [
+        ("host", "mail.example.net"),
+        ("tls", "tls"),
+        ("username", "sender@example.org"),
+        ("from", "Hermod <sender@example.org>"),
+    ] {
+        assert!(doc["email"][name].as_str() == Some(value));
+    }
+    assert_eq!(doc["email"]["port"].as_integer(), Some(465));
+    assert!(std::fs::read(&password).unwrap() == marker);
+    let first = std::fs::read(&key).unwrap();
+    assert_eq!(first.len(), 32);
+    #[cfg(unix)]
+    for f in [&password, &key] {
+        use std::os::unix::fs::MetadataExt;
+        let m = f.metadata().unwrap();
+        assert_eq!(m.mode() & 0o7777, 0o600);
+        assert_eq!(m.uid(), rustix::process::geteuid().as_raw());
+    }
+    let policy = || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let db = Db::open_read_only(&root.join("hermod.db")).await.unwrap();
+            let cfg = hermod_server::config::FileConfig::load(&config).unwrap();
+            let policy = db.email_policy(&cfg.email).await.unwrap();
+            db.close().await;
+            (policy.require, policy.password_reset)
+        })
+    };
+    assert_eq!(policy(), (true, true));
+    assert!(call(false).status.success());
+    std::fs::write(&source, "different fixture").unwrap();
+    assert!(!call(false).status.success());
+    assert!(std::fs::read(&password).unwrap() == marker);
+    assert!(std::fs::read(&key).unwrap() == first);
+    assert_eq!(policy(), (true, true));
+    std::fs::write(&answers, "[email]\nrequire=false\npassword_reset=false\n").unwrap();
+    assert!(call(false).status.success());
+    assert_eq!(policy(), (false, false));
+    assert!(std::fs::read(&key).unwrap() == first);
+    assert!(std::fs::read(&password).unwrap() == marker);
+    ok(&config, &["config", "check"], None);
+    std::fs::remove_file(&key).unwrap();
+    assert!(!call(false).status.success());
+    assert!(!key.exists());
+}
+
+#[test]
+fn setup_email_rejects_inline_passwords_and_rolls_back_failed_provisioning() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let config = root.join("hermod.toml");
+    let answers = setup_answers(root, "");
+    let base = std::fs::read_to_string(&answers).unwrap();
+    let args = ["setup", "--answers", answers.to_str().unwrap()];
+    let input = root.join("input");
+    std::fs::write(&input, "fixture").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    for invalid in [
+        "password='rejected-marker'".to_string(),
+        format!(
+            "password_source={:?}\nkey_file='missing/key'",
+            input.display().to_string()
+        ),
+        "require=true".into(),
+    ] {
+        std::fs::write(&answers,format!("{base}\n[email]\nenabled=true\nhost='mail.example.org'\nusername='sender'\nfrom='sender@example.org'\n{invalid}\n")).unwrap();
+        let out = run(&config, &args, None);
+        assert!(!out.status.success());
+        for stream in [out.stdout, out.stderr] {
+            assert!(!String::from_utf8_lossy(&stream).contains("rejected-marker"));
+        }
+        for f in ["hermod.toml", "hermod.db", "smtp-password", "email-key"] {
+            assert!(!root.join(f).exists());
+        }
+    }
+
+    // An invalid argument must not be quoted in a diagnostic either.
+    let out = run(&config, &["setup", "--smtp-password=rejected-marker"], None);
+    assert!(!out.status.success());
+    for stream in [out.stdout, out.stderr] {
+        assert!(!String::from_utf8_lossy(&stream).contains("rejected-marker"));
+    }
+
+    // Trigger a failure after both files have been installed. Only
+    // the files created by this invocation should be removed.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let original = format!(
+        "[server]\ndomain='example.org'\nbind='{}'\n",
+        listener.local_addr().unwrap()
+    );
+    std::fs::write(&config, &original).unwrap();
+    std::fs::write(&answers,format!(
+        "{base}\n[email]\nenabled=true\nhost='mail.example.org'\nusername='sender'\nfrom='sender@example.org'\npassword_source={:?}\n",
+        input.display().to_string()
+    )).unwrap();
+    let out = run(&config, &args, None);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("listening on"));
+    for stream in [out.stdout, out.stderr] {
+        assert!(!String::from_utf8_lossy(&stream).contains("fixture"));
+    }
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+    assert!(input.exists());
+    for f in ["hermod.db", "smtp-password", "email-key"] {
+        assert!(!root.join(f).exists());
     }
 }
 
