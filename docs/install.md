@@ -58,7 +58,8 @@ The steps:
     Nothing is written before a yes. The old file is copied to
     `hermod.toml.bak-DATE` first, comments and order are kept, and
     `config check` runs on the result.
-11. **The Owner account**, on a first setup: its name, then its password
+11. **The Owner account** is created with its role in one transaction.
+    On a first setup, its name, then its password
     twice at hidden prompts, as `user add --owner` asks. Skipped, with
     "The server has an Owner already", when there is one.
 12. **What is left**: the commands to start the service, set up nginx and

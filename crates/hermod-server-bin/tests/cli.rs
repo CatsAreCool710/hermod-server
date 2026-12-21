@@ -101,6 +101,37 @@ fn a_command_whose_reader_went_away_ends_quietly() {
 }
 
 #[test]
+fn first_install_makes_an_owner() {
+    let service = include_str!("../../../packaging/systemd/hermod.service");
+    let line = service
+        .lines()
+        .find(|l| l.contains(" user add "))
+        .expect("first install command");
+    assert!(line.ends_with(" --owner"));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hermod.toml");
+    std::fs::write(&path, "[server]\ndomain='example.org'\n").unwrap();
+    ok(
+        &path,
+        &["user", "add", "Kim", "--owner", "--password-stdin"],
+        Some("test fixture phrase\n"),
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let db = hermod_server::db::Db::open_read_only(&dir.path().join("hermod.db"))
+                .await
+                .unwrap();
+            assert_eq!(
+                db.find_user("Kim").await.unwrap().unwrap().role,
+                Some(hermod_proto::ServerRole::Owner)
+            );
+        });
+}
+
+#[test]
 fn admin_commands() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("hermod.toml");

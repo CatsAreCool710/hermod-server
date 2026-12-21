@@ -13,7 +13,7 @@
 #   sudo hermod-server --config /etc/hermod/hermod.toml config init --domain ptt.example.org
 #   (set [database] path = "/var/lib/hermod/hermod.db" in that file)
 #   sudo install -m 644 packaging/systemd/hermod.service /etc/systemd/system/
-#   sudo -u hermod hermod-server --config /etc/hermod/hermod.toml user add yourname --admin
+#   sudo -u hermod hermod-server --config /etc/hermod/hermod.toml user add yourname --owner
 #   sudo systemctl enable --now hermod
 #
 # Logs: journalctl -u hermod -f

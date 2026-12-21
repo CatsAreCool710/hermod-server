@@ -534,6 +534,8 @@ fn account_from(r: &sqlx::sqlite::SqliteRow) -> Account {
 pub enum NewAccount {
     /// Usable at once.
     Active { admin: bool },
+    /// An operator creating an account with its staff role already set.
+    Staff(ServerRole),
     /// Waits for an admin to approve it. `note` is the person's message.
     Pending { note: String },
 }
@@ -913,9 +915,12 @@ impl Db {
         registration: Option<&email::Registration>,
     ) -> Result<Account, AuthError> {
         let username = check_username(username)?;
-        let (admin, pending, note) = match kind {
-            NewAccount::Active { admin } => (admin, false, String::new()),
-            NewAccount::Pending { note } => (false, true, note.chars().take(500).collect()),
+        let (role, pending, note) = match kind {
+            NewAccount::Active { admin } => {
+                (admin.then_some(ServerRole::Admin), false, String::new())
+            }
+            NewAccount::Staff(role) => (Some(role), false, String::new()),
+            NewAccount::Pending { note } => (None, true, note.chars().take(500).collect()),
         };
         let mut tx = self.pool.begin().await.map_err(anyhow::Error::from)?;
         if let Some(code) = invite {
@@ -940,19 +945,21 @@ impl Db {
         let result = sqlx::query(
             "INSERT INTO users
                  (username, name_key, opaque_record, admin, pending, signup_note, local_only,
-                  skeleton)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+                  skeleton, owner, moderator)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
               WHERE NOT EXISTS
                     (SELECT 1 FROM users WHERE skeleton = ?8 AND name_key != ?2)",
         )
         .bind(&username)
         .bind(&name_key)
         .bind(record)
-        .bind(admin as i64)
+        .bind(role >= Some(ServerRole::Admin))
         .bind(pending as i64)
         .bind(note)
         .bind(local as i64)
         .bind(&skeleton)
+        .bind(role == Some(ServerRole::Owner))
+        .bind(role == Some(ServerRole::Moderator))
         .execute(&mut *tx)
         .await;
         if let Ok(done) = &result
@@ -983,7 +990,7 @@ impl Db {
                 id: done.last_insert_rowid(),
                 username,
                 disabled: false,
-                role: admin.then_some(ServerRole::Admin),
+                role,
                 auth_generation: 0,
                 suspended_until: 0,
                 suspended_reason: String::new(),
@@ -3461,6 +3468,48 @@ mod tests {
         );
         assert_eq!(check_username("Admins").unwrap(), "Admins");
         assert_eq!(check_channel_name("Server room").unwrap(), "Server room");
+    }
+
+    #[tokio::test]
+    async fn the_account_and_its_staff_role_are_one_write() {
+        let db = Db::open_in_memory().await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER stop_owner AFTER INSERT ON users WHEN new.owner=1
+          BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let make = |role| {
+            db.create_account_with_record("Kim", b"fixture", NewAccount::Staff(role), None, false)
+        };
+        assert!(make(ServerRole::Owner).await.is_err());
+        assert!(!db.name_taken("Kim").await.unwrap());
+        sqlx::query("DROP TRIGGER stop_owner")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            make(ServerRole::Owner).await.unwrap().role,
+            Some(ServerRole::Owner)
+        );
+        assert_eq!(
+            db.find_user("Kim").await.unwrap().unwrap().role,
+            Some(ServerRole::Owner)
+        );
+        db.create_account_with_record(
+            "Sam",
+            b"fixture",
+            NewAccount::Staff(ServerRole::Moderator),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.find_user("Sam").await.unwrap().unwrap().role,
+            Some(ServerRole::Moderator)
+        );
     }
 
     #[test]

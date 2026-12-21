@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Create a new account and its staff role in one database write. The systemd example now creates an Owner.
+
 - Register shutdown handlers before binding the listeners and telling systemd the server is ready.
 
 - Use the shared protocol revision that lets apps defer live messages until they verify a channel change. Server delivery and storage are unchanged.

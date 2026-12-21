@@ -1882,24 +1882,22 @@ async fn add_account(
     role: NewRole,
     config: &hermod_server::Config,
 ) -> anyhow::Result<String> {
+    use hermod_proto::ServerRole;
+    let kind = match role {
+        NewRole::Member => NewAccount::Active { admin: false },
+        NewRole::Moderator => NewAccount::Staff(ServerRole::Moderator),
+        NewRole::Admin => NewAccount::Staff(ServerRole::Admin),
+        NewRole::Owner => NewAccount::Staff(ServerRole::Owner),
+    };
     let account = db
         .create_account(
             name,
             password.expose_secret(),
-            NewAccount::Active {
-                admin: matches!(role, NewRole::Admin | NewRole::Owner),
-            },
-            // How the operator starts new accounts.
+            kind,
             config.federation.new_accounts == config::NewAccounts::Local,
         )
         .await
         .map_err(auth_error)?;
-    if role == NewRole::Owner {
-        db.set_owner(&account.username, true).await?;
-    }
-    if role == NewRole::Moderator {
-        db.set_moderator(&account.username, true).await?;
-    }
     Ok(account.username)
 }
 
