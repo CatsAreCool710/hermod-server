@@ -967,6 +967,109 @@ fn bad_config_is_reported() {
     assert!(err.contains("bnid"), "{err}");
 }
 
+/// A running test server owns its port. Reading the key must still
+/// work, but a second instance cannot start on that socket.
+fn check_running(config: &Path) -> String {
+    let out = run(config, &["config", "check"], None);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("listening on"));
+    let check = String::from_utf8(out.stdout).unwrap();
+    assert!(!check.contains("is valid."));
+    check
+}
+
+#[test]
+fn config_check_tests_the_startup_resources_without_creating_a_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("hermod.toml");
+    let write = |extra: &str| {
+        std::fs::write(
+            &config,
+            format!("[server]\ndomain='example.org'\nbind='127.0.0.1:0'\n{extra}"),
+        )
+        .unwrap()
+    };
+    let check = ["config", "check"];
+    for (extra, expected) in [
+        ("[logging]\ndirectory='hermod.toml'", "log"),
+        ("[database]\npath='missing/room.db'", "database"),
+        ("[federation]\nenabled=true\nblock_file='missing'", "block"),
+        (
+            "[email]\nenabled=true\nhost='smtp.example.org'\nusername='sender'\nfrom='sender@example.org'",
+            "email",
+        ),
+    ] {
+        write(extra);
+        let result = run(&config, &check, None);
+        assert!(
+            !result.status.success(),
+            "{expected} should have prevented startup"
+        );
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("is valid."));
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .to_lowercase()
+                .contains(expected)
+        );
+    }
+    write("[quic]\nenabled=true\ncert='missing.crt'\nkey='missing.key'");
+    let verdict = ok(&config, &check, None);
+    assert!(verdict.contains("QUIC is off") && verdict.matches("is valid.").count() == 1);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    write(&format!(
+        "[web]\nenabled=true\nbind='{}'",
+        listener.local_addr().unwrap()
+    ));
+    #[cfg(feature = "web")]
+    assert!(fails(&config, &check).contains("listening on"));
+    let port = listener.local_addr().unwrap().port();
+    std::fs::write(
+        &config,
+        format!("[server]\ndomain='example.org'\nbind='127.0.0.1:{port}'\n"),
+    )
+    .unwrap();
+    assert!(fails(&config, &check).contains("listening on"));
+    assert!(!dir.path().join("hermod.db").exists());
+}
+
+#[test]
+fn config_check_checks_both_private_mail_files_and_redacts_invalid_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("hermod.toml");
+    let mail = "[email]\nenabled=true\nhost='smtp.example.org'\nusername='sender'\nfrom='sender@example.org'\n";
+    let base = "[server]\ndomain='example.org'\nbind='127.0.0.1:0'\n";
+    let check = ["config", "check"];
+    std::fs::write(&config, format!("{base}{mail}")).unwrap();
+    let key = dir.path().join("email-key");
+    let password = dir.path().join("smtp-password");
+    let private = |file: &Path, data: &[u8]| {
+        std::fs::write(file, data).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    };
+    private(&key, &[0; 31]);
+    assert!(fails(&config, &check).contains("32"));
+    private(&key, &[0; 32]);
+    for data in [&b""[..], b"\n", &[0xff], &[0; 8193]] {
+        private(&password, data);
+        fails(&config, &check);
+    }
+    private(&password, b"fixture");
+    assert!(ok(&config, &check, None).contains("is valid."));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(fails(&config, &check).contains("private"));
+    }
+    std::fs::write(&config, format!("{base}{mail}port='private-marker'\n")).unwrap();
+    let error = fails(&config, &check);
+    assert!(error.contains("line") && !error.contains("private-marker"));
+}
+
 /// `config check` reads the keys out of the database. Where it cannot,
 /// it says so and does not say that there are none yet.
 #[test]
@@ -983,7 +1086,14 @@ fn config_check_says_when_the_keys_cannot_be_read() {
         ),
     )
     .unwrap();
-    let check = ok(&config, &["config", "check"], None);
+    let result = run(&config, &["config", "check"], None);
+    assert!(
+        !result.status.success(),
+        "a broken database must stop startup"
+    );
+    let check = String::from_utf8(result.stdout).unwrap();
+    assert!(!check.contains("is valid."));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("database"));
     assert!(
         check.contains("OPAQUE server key: could not check"),
         "{check}"
@@ -1237,7 +1347,7 @@ fn start_federating(
             "{domain} exited during startup"
         );
         if let Some(document) = discovery(port) {
-            let check = ok(config, &["config", "check"], None);
+            let check = check_running(config);
             let key = word_after(&check, "Federation signing key: ");
             assert!(
                 key.len() == 22 && document.contains(&format!("\"{key}\"")),
@@ -1407,7 +1517,7 @@ fn two_servers_federate_from_the_command_line() {
     let (org, net) = (org_dir.join("hermod.toml"), net_dir.join("hermod.toml"));
     let (org_server, _net) = start_pair(&org, &net, "");
     let org_port = org_server.port;
-    let check = ok(&org, &["config", "check"], None);
+    let check = check_running(&org);
     let key = word_after(&check, "Federation signing key: ").to_string();
     assert_eq!(key.len(), 22, "{check}");
     assert!(

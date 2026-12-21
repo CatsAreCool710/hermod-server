@@ -2,6 +2,7 @@
 mod output;
 
 mod federation;
+mod preflight;
 mod reports;
 mod setup;
 
@@ -255,7 +256,11 @@ enum ConfigCommand {
         federation: bool,
     },
     /// Read the config file, report mistakes, and show the settings in use.
-    Check,
+    Check {
+        /// Setup checks its proposed configuration before publication.
+        #[arg(long, hide = true)]
+        proposed: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -855,6 +860,7 @@ async fn run_server(config_path: &Path) -> anyhow::Result<()> {
     not_root()?;
     let shutdown = shutdown_signal().context("installing shutdown signal handlers")?;
     let file = FileConfig::load(config_path)?;
+    let preflight::Prepared { listener, web } = preflight::prepare(&file).await?;
     let log = logging::init(&file.logging)?;
     // From here on a panic leaves a line in the log and a crash file.
     crash::install(file.logging.directory.clone());
@@ -865,9 +871,6 @@ async fn run_server(config_path: &Path) -> anyhow::Result<()> {
         file.database.backup_before_migrate,
     )
     .await?;
-    let listener = tokio::net::TcpListener::bind(file.server.bind)
-        .await
-        .with_context(|| format!("listening on {}", file.server.bind))?;
     tracing::info!(
         domain = %file.server.domain,
         database = %file.database.path.display(),
@@ -875,7 +878,6 @@ async fn run_server(config_path: &Path) -> anyhow::Result<()> {
         "Hermod server {BUILD_INFO}, listening on ws://{}/ws",
         listener.local_addr()?
     );
-    let web = web_pages(&file.web).await?;
 
     let reload = tokio::spawn(reload_on_hangup(config_path.to_path_buf(), log));
     // The database is up to date and the listeners are bound: systemd may
@@ -1028,103 +1030,141 @@ async fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
                 if federation { "on" } else { "off" }
             );
         }
-        ConfigCommand::Check => {
-            let c = FileConfig::load(path)?;
-            say!("{} is valid.", path.display());
-            say!("Domain: {}", c.server.domain);
-            say!("Listening on: {}", c.server.bind);
-            match &c.server.websocket_url {
-                Some(url) => say!("Clients connect to: {url}"),
-                None => say!(
-                    "Clients connect to: wss:// plus the host that serves the discovery document"
-                ),
-            }
-            match (c.web.enabled(), c.web.bind) {
-                (false, _) => say!("Web pages: off"),
-                (true, Some(bind)) => say!("Web pages: on {bind}"),
-                (true, None) => say!("Web pages: beside the WebSocket"),
-            }
-            if !cfg!(feature = "web") {
-                say!("This build has no web pages, whatever the config says.");
-            }
-            say!("Database: {}", c.database.path.display());
-            say!(
-                "Copy before a database update: {}",
-                if c.database.backup_before_migrate {
-                    "yes"
-                } else {
-                    "no"
-                }
-            );
-            say!(
-                "Restart estimate told to the apps: {} seconds",
-                c.server.restart_seconds
-            );
-            say!(
-                "Password logins: OPAQUE (ristretto255, 3DH, Argon2id 19 MiB x 2, run by the apps)"
-            );
-            match opaque_key_state(&c.database.path).await {
-                Ok(Some(fingerprint)) => say!(
-                    "OPAQUE server key: set up, fingerprint {fingerprint}. It is in the database: back that up, as no password works without it."
-                ),
-                Ok(None) => say!(
-                    "OPAQUE server key: not made yet; the server makes it the first time it starts or an account is added."
-                ),
-                Err(e) => say!("OPAQUE server key: could not check ({e:#})"),
-            }
-            if c.federation.enabled {
-                match c.federation.mode {
-                    config::FederationMode::Open => {
-                        say!("Federation: on, with every server that is not blocked")
-                    }
-                    config::FederationMode::Allowlist => say!(
-                        "Federation: on, with the {} servers on the allow list only",
-                        c.federation.allow.len()
-                    ),
-                }
-                say!(
-                    "Other servers reach this one at: {}",
-                    hermod_server::federation::endpoint(&c.runtime())
-                );
-                match federation_key_state(&c.database.path).await {
-                    Ok(Some((id, fingerprint))) => say!(
-                        "Federation signing key: {id}, fingerprint {fingerprint}. It is in the database."
-                    ),
-                    Ok(None) => say!(
-                        "Federation signing key: not made yet; the server makes it the first time it starts with federation on."
-                    ),
-                    Err(e) => say!("Federation signing key: could not check ({e:#})"),
-                }
+        ConfigCommand::Check { proposed } => {
+            not_root()?;
+            let c = if proposed {
+                FileConfig::at_path(&std::io::read_to_string(std::io::stdin().lock())?, path)?
             } else {
-                say!("Federation: off");
-            }
-            match brand_state(&c).await {
-                Ok(Some(lines)) => {
-                    for line in lines {
-                        say!("{line}");
-                    }
-                }
-                Ok(None) => say!(
-                    "Name, description, colors and logo: none yet; set them with hermod-server setup or on /admin/server."
-                ),
-                Err(e) => say!("Name and branding: could not check ({e:#})"),
-            }
-            say!("Talk time limit: {} seconds", c.talk.max_seconds);
-            say!("Highest voice quality: {}", c.talk.quality);
-            say!("Log level: {}", c.logging.level);
-            match &c.logging.directory {
-                Some(dir) => say!("Log files: {}", dir.display()),
-                None => say!("Log files: none, standard error only"),
-            }
+                FileConfig::load(path)?
+            };
+            check_config(c, path).await?;
         }
     }
     Ok(())
 }
 
+async fn check_config(c: FileConfig, path: &Path) -> anyhow::Result<()> {
+    let mut blockers = Vec::new();
+    if let Err(e) = preflight::prepare(&c).await {
+        blockers.push(format!("{e:#}"));
+    }
+    if let Some(transport) = c.runtime().quic
+        && let Err(e) = transport.check()
+    {
+        say!("Warning: QUIC is off, clients will use the WebSocket: {e:#}");
+    }
+    say!("Domain: {}", c.server.domain);
+    say!("Listening on: {}", c.server.bind);
+    match &c.server.websocket_url {
+        Some(url) => say!("Clients connect to: {url}"),
+        None => say!("Clients connect to: wss:// plus the host that serves the discovery document"),
+    }
+    match (c.web.enabled(), c.web.bind) {
+        (false, _) => say!("Web pages: off"),
+        (true, Some(bind)) => say!("Web pages: on {bind}"),
+        (true, None) => say!("Web pages: beside the WebSocket"),
+    }
+    if !cfg!(feature = "web") {
+        say!("This build has no web pages, whatever the config says.");
+    }
+    say!("Database: {}", c.database.path.display());
+    say!(
+        "Copy before a database update: {}",
+        if c.database.backup_before_migrate {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+    say!(
+        "Restart estimate told to the apps: {} seconds",
+        c.server.restart_seconds
+    );
+    say!("Password logins: OPAQUE (ristretto255, 3DH, Argon2id 19 MiB x 2, run by the apps)");
+    match opaque_key_state(&c.database.path).await {
+        Ok(Some(fingerprint)) => say!(
+            "OPAQUE server key: set up, fingerprint {fingerprint}. It is in the database: back that up, as no password works without it."
+        ),
+        Ok(None) => say!(
+            "OPAQUE server key: not made yet; the server makes it the first time it starts or an account is added."
+        ),
+        Err(e) => {
+            say!("OPAQUE server key: could not check ({e:#})");
+            blockers.push("could not read the server key".to_owned());
+        }
+    }
+    if c.federation.enabled {
+        match c.federation.mode {
+            config::FederationMode::Open => {
+                say!("Federation: on, with every server that is not blocked")
+            }
+            config::FederationMode::Allowlist => say!(
+                "Federation: on, with the {} servers on the allow list only",
+                c.federation.allow.len()
+            ),
+        }
+        say!(
+            "Other servers reach this one at: {}",
+            hermod_server::federation::endpoint(&c.runtime())
+        );
+        match federation_key_state(&c.database.path).await {
+            Ok(Some((id, fingerprint))) => say!(
+                "Federation signing key: {id}, fingerprint {fingerprint}. It is in the database."
+            ),
+            Ok(None) => say!(
+                "Federation signing key: not made yet; the server makes it the first time it starts with federation on."
+            ),
+            Err(e) => {
+                say!("Federation signing key: could not check ({e:#})");
+                blockers.push("could not read the federation key".to_owned());
+            }
+        }
+    } else {
+        say!("Federation: off");
+    }
+    match brand_state(&c).await {
+        Ok(Some(lines)) => {
+            for line in lines {
+                say!("{line}");
+            }
+        }
+        Ok(None) => say!(
+            "Name, description, colors and logo: none yet; set them with hermod-server setup or on /admin/server."
+        ),
+        Err(e) => {
+            say!("Name and branding: could not check ({e:#})");
+            blockers.push("could not read the server settings".to_owned());
+        }
+    }
+    say!("Talk time limit: {} seconds", c.talk.max_seconds);
+    say!("Highest voice quality: {}", c.talk.quality);
+    say!("Log level: {}", c.logging.level);
+    match &c.logging.directory {
+        Some(dir) => say!("Log files: {}", dir.display()),
+        None => say!("Log files: none, standard error only"),
+    }
+    if !blockers.is_empty() {
+        bail!("Server cannot start:\n{}", blockers.join("\n"));
+    }
+    say!("{} is valid.", path.display());
+    Ok(())
+}
+
+/// An existing empty database is still a first startup.
+async fn initialized_database(path: &Path) -> anyhow::Result<bool> {
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    let db = Db::open_read_only(path).await?;
+    let result = db.check_migrations().await;
+    db.close().await;
+    result
+}
+
 /// How the server presents itself, from the database, if it exists:
 /// read without changing it.
 async fn brand_state(c: &FileConfig) -> anyhow::Result<Option<Vec<String>>> {
-    if !c.database.path.exists() {
+    if !initialized_database(&c.database.path).await? {
         return Ok(None);
     }
     let db = Db::open_read_only(&c.database.path).await?;
@@ -1150,7 +1190,11 @@ async fn brand_state(c: &FileConfig) -> anyhow::Result<Option<Vec<String>>> {
         ),
         format!(
             "Contact: email {}, account {}",
-            or_none(&info.contact_email),
+            if info.contact_email.is_some() {
+                "set"
+            } else {
+                "none"
+            },
             or_none(&info.contact_account)
         ),
         format!(
@@ -1164,7 +1208,7 @@ async fn brand_state(c: &FileConfig) -> anyhow::Result<Option<Vec<String>>> {
 /// The fingerprint of the server's OPAQUE key, if the database exists and
 /// has one: read without changing the database.
 async fn opaque_key_state(path: &Path) -> anyhow::Result<Option<String>> {
-    if !path.exists() {
+    if !initialized_database(path).await? {
         return Ok(None);
     }
     Db::open_read_only(path)
@@ -1196,7 +1240,7 @@ fn ask_federation() -> anyhow::Result<bool> {
 /// servers with, if the database exists and has one: read without
 /// changing the database.
 async fn federation_key_state(path: &Path) -> anyhow::Result<Option<(String, String)>> {
-    if !path.exists() {
+    if !initialized_database(path).await? {
         return Ok(None);
     }
     let keys = Db::open_read_only(path).await?.federation_keys().await?;

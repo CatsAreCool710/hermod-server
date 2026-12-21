@@ -228,12 +228,25 @@ impl Code {
     }
 }
 
+type PreparedMail = (Transport, Zeroizing<Vec<u8>>, Mailbox);
+
 impl Mailer {
     pub fn open(settings: &Settings) -> anyhow::Result<Option<Arc<Self>>> {
         #[cfg(any(test, feature = "test-mail"))]
         if let Some((stub, key)) = &settings.stub {
             return Ok(Some(Self::stub(stub.clone(), key.clone())));
         }
+        Ok(Self::prepare(settings)?
+            .map(|(transport, key, from)| Self::worker(transport, key, from)))
+    }
+
+    /// Use the same file, sender and TLS preparation as startup, without
+    /// creating a worker, contacting the relay or sending anything.
+    pub fn check(settings: &Settings) -> anyhow::Result<()> {
+        Self::prepare(settings).map(drop)
+    }
+
+    fn prepare(settings: &Settings) -> anyhow::Result<Option<PreparedMail>> {
         settings.validate()?;
         if !settings.enabled {
             return Ok(None);
@@ -263,7 +276,7 @@ impl Mailer {
             .timeout(Some(Duration::from_secs(15)))
             .build();
         let from = settings.from.parse().ok().context("Invalid SMTP sender")?;
-        Ok(Some(Self::worker(Transport::Smtp(smtp), key, from)))
+        Ok(Some((Transport::Smtp(smtp), key, from)))
     }
 
     fn worker(transport: Transport, key: Zeroizing<Vec<u8>>, from: Mailbox) -> Arc<Self> {

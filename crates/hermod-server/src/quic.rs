@@ -162,6 +162,18 @@ async fn self_made(
     ))
 }
 
+impl QuicConfig {
+    /// Check the optional transport without issuing a certificate or
+    /// starting the file watcher. The WebSocket remains available on error.
+    pub fn check(&self) -> anyhow::Result<()> {
+        if let (Some(cert), Some(key)) = (&self.cert, &self.key) {
+            load_files(cert, key, &rustls::crypto::aws_lc_rs::default_provider())?;
+        }
+        bind_udp(self.bind).with_context(|| format!("binding UDP on {}", self.bind))?;
+        Ok(())
+    }
+}
+
 /// Starts listening (UDP). Returns what clients need to know.
 pub(crate) async fn start(state: AppState, quic: &QuicConfig) -> anyhow::Result<QuicInfo> {
     use sha2::Digest;

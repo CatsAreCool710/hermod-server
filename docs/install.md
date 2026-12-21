@@ -198,7 +198,7 @@ file, so your changes are kept across upgrades. The packaged program reads
 After installing, the package prints the first steps:
 
 1. Set your domain in `/etc/hermod/hermod.toml`, then run
-   `hermod-server config check`.
+   `sudo -u hermod hermod-server config check`.
 2. Add yourself as the Owner, as the server's own user:
    `sudo -u hermod hermod-server user add yourname --owner`
 3. `sudo systemctl enable --now hermod`
@@ -326,8 +326,9 @@ sudo -u hermod hermod-server user list
 ```
 
 `HERMOD_ALLOW_ROOT=1` lifts this, for containers that have no other
-user. `config init`, `config check` and `server status` do not open the
-database for writing, and may be run as root.
+user. Run `config check` as the service user before starting the service
+so it tests the real permissions and can bind the ports. `config init`
+and `server status` may also be run as root.
 
 ## The service
 

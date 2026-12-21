@@ -43,10 +43,13 @@ toml = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }
 url = "2.5.9"
 
+# Probe directory access and check space for the pre-migration copy.
+tempfile = "3.27.0"
+fs2 = "0.4"
+
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["io-util", "process", "time"] }
 hermod-e2ee = { path = "../../protocol/crates/hermod-e2ee" }
-tempfile = "3.27.0"
 
 [target."cfg(unix)".dependencies]
 rustix = { version = "1", features = ["process", "fs"] }

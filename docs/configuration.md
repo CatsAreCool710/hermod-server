@@ -47,8 +47,8 @@ After every edit, run:
 hermod-server config check
 ```
 
-Unknown keys and values out of range are errors, not ignored, so a typo is
-caught here instead of when the server starts. The error names the key.
+Unknown keys and values out of range are errors. The parser reports the
+line of a bad setting without printing its contents.
 `config check` then shows the settings in use, one per line:
 
 - **Domain**.
@@ -80,8 +80,14 @@ caught here instead of when the server starts. The error names the key.
 The talk time limit and the highest voice quality shown are the config
 file's. An Owner may have set others from an app (below).
 
-`config init` and `config check` do not need the server's user, and may be
-run as root.
+Run `config check` as the service user with the service stopped.
+It tries the WebSocket and separate web listeners together, checks the
+log directory, the database and migration history, available space for a
+pending backup, the federation block file and private mail files. It
+does not create a database, migrate it, or send mail. A startup error
+gives a nonzero exit. If only QUIC is unavailable, the check warns
+that clients will use the WebSocket. Only `config init` needs no service
+account.
 
 ## What Owners change from the apps
 
@@ -674,9 +680,9 @@ turn it on: it says what other servers learn, and what to add to nginx.
 - `block_file` (not set to start with): a file of more domains to block,
   one on each line. Empty lines and lines that start with `#` are
   skipped. A line that is not a domain is skipped, and the log says so.
-  The server reads the file again within 5 seconds of a change. If the
-  file cannot be read, nothing in it is blocked, and the log says "the
-  block file could not be read, so nothing in it is blocked".
+  The server reads the file again within 5 seconds of a change. An
+  unreadable file prevents startup. If a later read fails, the last
+  successfully loaded list stays in force.
 - `endpoint` (not set to start with): the address other servers reach
   this one at. It must start with `https://` and end in `/s2s/1`. Not
   set, it is `/s2s/1` on the host of `[server] websocket_url`, or on the

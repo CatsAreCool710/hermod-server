@@ -91,15 +91,7 @@ pub(crate) async fn load(db: &Db, section: &FederationSection) -> anyhow::Result
         file_changed: file_changed(section),
     };
     if let Some(file) = &section.block_file {
-        match read_block_file(file) {
-            Ok(domains) => policy.block.extend(domains),
-            // A block list that cannot be read must not open the server
-            // to everyone on it without a word.
-            Err(e) => tracing::error!(
-                file = %file.display(),
-                "the block file could not be read, so nothing in it is blocked: {e}"
-            ),
-        }
+        policy.block.extend(read_block_file(file)?);
     }
     Ok(policy)
 }
@@ -200,8 +192,9 @@ mod tests {
         assert!(!policy.allows("worse.example"));
         assert!(policy.allows("example.net"));
         assert!(policy.file_changed.is_some());
-        // A file that is gone blocks nothing, and says so in the log.
+        // Never install an empty replacement policy if reading fails.
         std::fs::remove_file(&file).unwrap();
-        assert!(load(&db, &section).await.unwrap().allows("worse.example"));
+        assert!(load(&db, &section).await.is_err());
+        assert!(!policy.allows("worse.example"));
     }
 }

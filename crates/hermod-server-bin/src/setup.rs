@@ -775,6 +775,47 @@ fn like_folder(_path: &Path, _mode: u32, _owner_too: bool) -> anyhow::Result<()>
     Ok(())
 }
 
+/// The packaged service account owns the data directory. A privileged
+/// installer cannot tell which inputs that account will be able to open.
+/// Pass the proposed file on stdin rather than putting its text in argv.
+async fn check_as_service(path: &Path, text: &str) -> anyhow::Result<()> {
+    let config = FileConfig::at_path(text, path)?;
+    #[cfg(unix)]
+    if rustix::process::geteuid().is_root() && crate::not_root().is_err() {
+        use std::io::Write;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let parent = config
+            .database
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let st = rustix::fs::stat(parent)?;
+        if st.st_uid == 0 {
+            bail!("The database folder must belong to the service user. Check the database path.");
+        }
+        let mut child = Command::new(std::env::current_exe()?)
+            .arg("--config")
+            .arg(path)
+            .args(["config", "check", "--proposed"])
+            .uid(st.st_uid)
+            .gid(st.st_gid)
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let sent = child
+            .stdin
+            .take()
+            .context("opening the config check")?
+            .write_all(text.as_bytes());
+        let status = child.wait()?;
+        sent?;
+        anyhow::ensure!(status.success(), "Config check failed as the service user.");
+        return Ok(());
+    }
+    crate::check_config(config, path).await
+}
+
 // --- the command ---------------------------------------------------------------
 
 pub async fn run(args: SetupArgs, path: &Path) -> anyhow::Result<()> {
@@ -881,7 +922,7 @@ pub async fn run(args: SetupArgs, path: &Path) -> anyhow::Result<()> {
     }
     say!();
     say!("Config check:");
-    crate::config_command(crate::ConfigCommand::Check, path).await?;
+    check_as_service(path, &new_text).await?;
 
     // The database: settings and information, then the Owner.
     let db_path = placed(path, &plan.database);

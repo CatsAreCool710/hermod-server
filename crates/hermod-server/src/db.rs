@@ -684,11 +684,55 @@ impl Db {
             .await
             .with_context(|| format!("opening database {}", path.display()))?;
         let db = Db::from_pool(pool);
+        db.check_migrations().await?;
         if backup {
             db.backup_before_migrating(path).await?;
         }
         db.migrate().await?;
         Ok(db)
+    }
+
+    /// Validate the migration ledger before any backup or schema changes.
+    /// A new empty database needs no backup. A database without a known
+    /// migration history must not be mistaken for a new one.
+    pub async fn check_migrations(&self) -> anyhow::Result<bool> {
+        let ledger: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='_sqlx_migrations')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if ledger {
+            let applied: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(
+                "SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version",
+            )
+            .fetch_all(&self.pool)
+            .await?;
+            let mut expected = MIGRATOR
+                .iter()
+                .filter(|m| !m.migration_type.is_down_migration());
+            for (version, ok, checksum) in &applied {
+                anyhow::ensure!(*ok, "database migration {version} did not finish");
+                let Some(m) = expected.next() else {
+                    anyhow::bail!(
+                        "unknown migration {version}: the server is older than the database or the database predates the schema reset"
+                    );
+                };
+                anyhow::ensure!(
+                    m.version == *version && m.checksum.as_ref() == checksum.as_slice(),
+                    "database migration {version} does not match this schema. Check for a database from before the schema reset"
+                );
+            }
+            if !applied.is_empty() {
+                return Ok(true);
+            }
+        }
+        let tables:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name!='_sqlx_migrations')")
+            .fetch_one(&self.pool).await?;
+        anyhow::ensure!(
+            !tables,
+            "unrecognized database schema without a migration history"
+        );
+        Ok(false)
     }
 
     /// The migrations this version of the server has that the database has
@@ -3815,6 +3859,9 @@ mod tests {
         .await
         .unwrap();
         db.pool.close().await;
+        let check = Db::open_read_only(&path).await.unwrap();
+        assert!(check.check_migrations().await.is_err());
+        check.close().await;
         let err = Db::open(&path).await.err().expect("refused");
         assert!(
             format!("{err:#}").contains("older than the database"),

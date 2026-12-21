@@ -1,6 +1,8 @@
 # Troubleshooting
 
-Start with the log and the config check:
+Start with the log. Run the config check as the service user when the
+server is stopped. A running instance has already claimed its ports,
+so the check will report that a second one cannot start.
 
 ```sh
 journalctl -u hermod -e

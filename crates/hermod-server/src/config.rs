@@ -952,8 +952,14 @@ impl FileConfig {
                 path.display()
             )
         })?;
+        Self::at_path(&text, path)
+    }
+
+    /// Validate proposed settings against their final location, without
+    /// writing a configuration file or changing the working directory.
+    pub fn at_path(text: &str, path: &Path) -> anyhow::Result<Self> {
         let mut config =
-            Self::parse(&text).with_context(|| format!("in config file {}", path.display()))?;
+            Self::parse(text).with_context(|| format!("in config file {}", path.display()))?;
         let base = path.parent().unwrap_or(Path::new("."));
         // Relative to the config file's folder.
         config.email.place(base);
@@ -997,8 +1003,15 @@ impl FileConfig {
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let mut config: FileConfig = toml::from_str(text).map_err(|e| {
             if text.contains("[email]") {
+                // Do not include the parser's source snippet or values.
+                let start = e.span().map_or(0, |s| s.start.min(text.len()));
+                let line = text.as_bytes()[..start]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
                 anyhow::anyhow!(
-                    "Invalid configuration. Check the section names, settings and types."
+                    "Invalid configuration at line {line}. Check the setting and its type."
                 )
             } else {
                 anyhow::Error::from(e)
