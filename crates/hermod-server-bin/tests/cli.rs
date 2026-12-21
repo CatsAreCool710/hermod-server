@@ -1098,8 +1098,7 @@ fn sigterm_stops_the_server_cleanly() {
         }
     }
     assert!(seen.contains("listening on"), "{seen}");
-    // A moment for the handlers, which are set as serving starts.
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    // Send immediately, even if serving has not polled its stop future yet.
     let pid = rustix::process::Pid::from_child(&child);
     rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
     for line in log {

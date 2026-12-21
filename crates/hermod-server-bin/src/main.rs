@@ -830,6 +830,7 @@ fn not_root() -> anyhow::Result<()> {
 
 async fn run_server(config_path: &Path) -> anyhow::Result<()> {
     not_root()?;
+    let shutdown = shutdown_signal().context("installing shutdown signal handlers")?;
     let file = FileConfig::load(config_path)?;
     let log = logging::init(&file.logging)?;
     // From here on a panic leaves a line in the log and a crash file.
@@ -857,8 +858,8 @@ async fn run_server(config_path: &Path) -> anyhow::Result<()> {
     // The database is up to date and the listeners are bound: systemd may
     // count the server as started, and watch that it stays alive.
     let watchdog = tokio::spawn(tell_systemd());
-    let stop = async {
-        shutdown_signal().await;
+    let stop = async move {
+        shutdown.await;
         tracing::info!("asked to stop");
         systemd_stopping();
     };
@@ -1928,25 +1929,27 @@ fn read_new_password(from_stdin: bool) -> anyhow::Result<SecretString> {
     Ok(first)
 }
 
-/// Resolves on Ctrl+C, or on SIGTERM under Linux (systemd stop): the
-/// server then stops gracefully ([`serve_until`]).
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let term = async {
-        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            s.recv().await;
+/// Install the handlers synchronously. A signal received while startup
+/// finishes is pending when serving first polls its stop future.
+#[cfg(unix)]
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = term.recv() => {}
         }
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = term => {}
-    }
+    })
+}
+
+#[cfg(windows)]
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    Ok(async move {
+        interrupt.recv().await;
+    })
 }
 
 /// "1 web login" or "3 web logins".
@@ -1961,6 +1964,12 @@ fn web_logins(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_handlers_are_registered_before_the_stop_future_is_polled() {
+        let stop = super::shutdown_signal().expect("handlers installed before listening");
+        drop(stop);
+    }
 
     #[test]
     fn operators_cannot_read_cases_or_target_a_private_room() {

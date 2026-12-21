@@ -329,7 +329,9 @@ seconds without a ping counts as a crash.
 ## Stopping and restarting
 
 `systemctl stop hermod` and `systemctl restart hermod` (SIGTERM), and
-Ctrl+C in a terminal, stop the server gracefully:
+Ctrl+C in a terminal, stop the server gracefully. The server installs
+the handlers before binding its listeners, so a stop immediately after
+readiness follows the same steps.
 
 1. It takes no new connections.
 2. It tells every connected app that it is restarting and about how long
