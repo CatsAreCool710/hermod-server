@@ -1674,7 +1674,7 @@ async fn channel_command(cmd: ChannelCommand, db: &Db, domain: &str) -> anyhow::
         ChannelCommand::Capacity => {
             let (channels, bytes) = db.private_capacity().await?;
             let noun = if channels == 1 { "channel" } else { "channels" };
-            say!("{channels} invite-only {noun}, {bytes} bytes of stored history.");
+            say!("{channels} private {noun}, {bytes} bytes of stored history.");
         }
         ChannelCommand::Servers { name } => {
             let PublicLinks {

@@ -273,8 +273,8 @@ Moderators keep order:
   see [reports](#reports).
 - See public channels, their Owners, when each was created, recent
   member counts and how many visible connections are open.
-- Suspend or delete a public channel, or lift its suspension. For an
-  invite-only channel, open a verified member report to act on that
+- Suspend or delete a public channel, or lift its suspension. For a
+  private channel, open a verified member report to act on that
   channel. Staff never see its id or a list of private channels.
 - **Delete channel**: its conversation, history, rules and members are
   deleted for everyone, and those in it are told. A public channel's name
@@ -298,7 +298,7 @@ Admins also look after accounts:
   disabled or enabled only with `hermod-server user disable` and
   `hermod-server user enable`.
 - Suspend an account for a time, and end a suspension early.
-- Give one account its own number of invite-only channels it may have
+- Give one account its own number of private channels it may have
   created and still have, in place of the server's number.
 - Give one channel its own number of members it may have, in place of
   the server's number for its kind, on the `/admin` web page.
@@ -344,13 +344,13 @@ own keys; see [channel staff](../protocol/docs/encryption.md#channel-staff).
 - A channel's Moderators kick someone from the conversation, delete a
   text or voice message for everyone, nudge the whole channel, and
   interrupt someone who is talking. A kick from a public channel puts
-  the person out for the moment. A kick from an invite-only channel
+  the person out for the moment. A kick from a private channel
   ends their membership: they need a new invite link to come back.
   Lifting a ban leaves any separate kick in force, even if both apply
   to the same device and neither has reached the group yet.
 - Its Admins also ban people, change the channel's settings (its talk time
   limit, history, voice quality and welcome message) and choose its
-  Moderators. In an invite-only channel they can kick someone and
+  Moderators. In a private channel they can kick someone and
   change the channel's key at once (**Kick and change key...** in the
   apps), so that keeping that person out does not rest on the server
   that hosts the channel.
@@ -382,7 +382,7 @@ Anyone with an account can report a person or a channel to the server's
 staff from the apps. A report can include the following information.
 
 - Whom or what it is about: a person's full address, a public channel
-  as `#Name@domain`, or the generic label “Invite-only channel”.
+  as `#Name@domain`, or the generic label “Private channel”.
 - What happened, one of: Spam, Harassment or threats, Hate, Sexual
   content, Pretending to be someone else, Illegal, Something else.
 - A note in the reporter's own words, at most 1,000 characters. It can
@@ -449,7 +449,7 @@ app. Open a case to see what was submitted. A recording is available
 from its web page after another access check. The server records the
 read and each download. Operators have no direct case commands.
 
-For an invite-only channel the host checks the reporter's admission
+For a private channel the host checks the reporter's admission
 when the case is filed. Only an authorized case can offer a channel
 action. The case never reveals an internal routing id, a link to join,
 or other cases about that private room.
@@ -795,7 +795,7 @@ for the public group.
 
 A Moderator can keep an account out of public channels. The account
 opens no public channel and creates no public channel. Its contacts, its
-group conversations and the invite-only channels it is in are not
+group conversations and the private channels it is in are not
 touched. It lasts until a staff member lets the account back in.
 
 - The account is put out of the public channels it has open, at once.
@@ -824,7 +824,7 @@ The commands:
 
 - `hermod-server user restrict NAME` keeps the account out: "Kim is
   kept out of public channels until you let them back in. Contacts and
-  invite-only channels are not touched." For an address on another
+  private channels are not touched." For an address on another
   server: "sam@example.net is kept out of the public channels of
   example.org until you let them back in."
 - `hermod-server user unrestrict NAME` lets it back in: "Kim can open
@@ -858,7 +858,7 @@ What a local account cannot do:
   server hosts.
 - It cannot open, create or ask to join a channel that other servers
   can reach, on this server either: a channel written
-  `#Name@example.org`, or an invite-only channel that takes people from
+  `#Name@example.org`, or a private channel that takes people from
   other servers. The server
   says: "Your account is local to example.org, so it cannot be in a
   channel that other servers can reach."
@@ -876,7 +876,7 @@ What a local account cannot do:
   of them that the account is local to this server.
 
 What a local account keeps: its contacts on this server, the channels on
-this server only (`&Name`), and the invite-only channels that take
+this server only (`&Name`), and the private channels that take
 people from this server only. Its contacts on other servers stay in its
 list and are shown as not reachable.
 
@@ -979,12 +979,12 @@ Every `hermod-server user` command:
   person cannot undo; see [local accounts](#local-accounts).
 - `user federated NAME`: lets the account reach other servers again, and
   gives the choice back to the person.
-- `user channels NAME N`: gives the account its own number of invite-only
+- `user channels NAME N`: gives the account its own number of private
   channels it may have created and still have, in place of
-  `[channels] private_per_account`: "Kim can have 40 invite-only
-  channels." `0` is no limit: "Kim can have any number of invite-only
+  `[channels] private_per_account`: "Kim can have 40 private
+  channels." `0` is no limit: "Kim can have any number of private
   channels." `user channels NAME default` puts the account back on the
-  server's number: "Kim can have as many invite-only channels as the
+  server's number: "Kim can have as many private channels as the
   server allows everyone." `N` is at most 100,000. The account must be one
   of this server; an account of another server creates no channels here.
   Each change is in `audit list`. Admins and Owners can do the same on

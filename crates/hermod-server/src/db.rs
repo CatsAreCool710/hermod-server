@@ -485,8 +485,9 @@ async fn count_private(
         .fetch_one(&mut **tx)
         .await?;
         if has >= i64::from(most) {
+            let noun = if has == 1 { "channel" } else { "channels" };
             return Ok(Err(format!(
-                "You have {has} invite-only channels, the most this server allows one account. Deleting one frees a slot."
+                "You have {has} private {noun}, the most this server allows one account. Deleting one frees a slot."
             )));
         }
     }
@@ -4895,6 +4896,15 @@ mod tests {
         // Two, and no third. A public channel is not one of them, and
         // has its own count.
         assert_eq!(make(&rooms[0], pool(kim.id)).await, Ok(true));
+        let one = Maker {
+            private_per_account: 1,
+            ..pool(kim.id)
+        };
+        assert_eq!(
+            make(&rooms[1], one).await.unwrap_err(),
+            "You have 1 private channel, the most this server allows one account. Deleting one frees a slot."
+        );
+        assert_eq!(db.channels_made(kim.id).await.unwrap(), (0, 1));
         db.set_role("Kim", Some(ServerRole::Admin)).await.unwrap();
         db.create_channel(
             "A",
@@ -4915,7 +4925,7 @@ mod tests {
         assert_eq!(make(&rooms[1], pool(kim.id)).await, Ok(true));
         assert_eq!(
             make(&rooms[2], pool(kim.id)).await.unwrap_err(),
-            "You have 2 invite-only channels, the most this server allows one account. Deleting one frees a slot."
+            "You have 2 private channels, the most this server allows one account. Deleting one frees a slot."
         );
         assert_eq!(
             db.create_channel(

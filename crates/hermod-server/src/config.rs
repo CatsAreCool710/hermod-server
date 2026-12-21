@@ -1328,10 +1328,10 @@ idle_days = 90
 # and Owners) or "nobody".
 public = "staff"
 private = "everyone"
-# Most invite-only channels one account may have made and still have.
+# Most private channels one account may have made and still have.
 # Deleting one frees a slot. Staff have no limit. Use 0 for no limit.
 private_per_account = 25
-# Most members one invite-only channel may have, and one public channel
+# Most members one private channel may have, and one public channel
 # (accounts that opened it in the last 30 days, of this server or
 # another); 0 for no limit. The server's staff count as members.
 private_members = 100

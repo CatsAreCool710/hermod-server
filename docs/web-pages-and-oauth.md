@@ -148,7 +148,7 @@ link to the project, which Owners cannot take away. See
 - `/admin/accounts/NAME`, **Account NAME**, for the same staff. It says
   how an account of this server stands (its role, whether it is
   disabled, suspended or kept out of public channels, whether it is
-  local to this server and who set that, and how many invite-only
+  local to this server and who set that, and how many private
   channels it has created and may have), lists what the
   staff did about it before, and has these forms:
   - **Warning for NAME**, then **Send the warning**.
@@ -164,8 +164,8 @@ link to the project, which Owners cannot take away. See
     account reaches no other server, and the person cannot undo it.
     **Let NAME reach other servers again** undoes it. See
     [local accounts](accounts.md#local-accounts).
-  - **Invite-only channels NAME can have**, for Admins and Owners: a
-    number, with 0 for no limit, then **Set the number of invite-only
+  - **Private channels NAME can have**, for Admins and Owners: a
+    number, with 0 for no limit, then **Set the number of private
     channels**. Leave the field empty to put the account back on the
     server's number, `[channels] private_per_account`.
 

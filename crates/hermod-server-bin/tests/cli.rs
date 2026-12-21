@@ -463,7 +463,14 @@ fn admin_commands() {
         vec!["audit", "list"],
     ] {
         let out = ok(&config, &args, None);
-        for hidden in [&den, "Den", "Choir", "For the choir", "invite-only"] {
+        for hidden in [
+            &den,
+            "Den",
+            "Choir",
+            "For the choir",
+            "invite-only",
+            "private channel",
+        ] {
             assert!(!out.contains(hidden), "{out}");
         }
     }
@@ -481,7 +488,7 @@ fn admin_commands() {
     }
     assert_eq!(
         ok(&config, &["channel", "capacity"], None).trim(),
-        "1 invite-only channel, 0 bytes of stored history."
+        "1 private channel, 0 bytes of stored history."
     );
     // The config that `config init` writes names the two limits, and
     // one that still names the old `members` is refused.
@@ -817,7 +824,7 @@ fn accounts_are_warned_suspended_and_kept_out_from_the_command_line() {
     // limit, or the server's number again.
     assert!(
         ok(&config, &["user", "channels", "Sam", "40"], None)
-            .contains("Sam can have 40 invite-only channels.")
+            .contains("Sam can have 40 private channels.")
     );
     assert!(
         ok(
@@ -825,11 +832,11 @@ fn accounts_are_warned_suspended_and_kept_out_from_the_command_line() {
             &["user", "channels", "@sam@example.org", "0"],
             None
         )
-        .contains("Sam can have any number of invite-only channels.")
+        .contains("Sam can have any number of private channels.")
     );
     assert!(
         ok(&config, &["user", "channels", "Sam", "default"], None)
-            .contains("Sam can have as many invite-only channels as the server allows everyone.")
+            .contains("Sam can have as many private channels as the server allows everyone.")
     );
     assert!(
         fails(&config, &["user", "channels", "Sam", "many"])
@@ -843,9 +850,9 @@ fn accounts_are_warned_suspended_and_kept_out_from_the_command_line() {
     assert!(fails(&config, &["user", "channels", "Nobody", "5"]).contains("No account named"));
     let record = ok(&config, &["audit", "list", "--about", "sam"], None);
     for line in [
-        "operator set how many invite-only channels there can be for Sam@example.org: 40.",
-        "operator set how many invite-only channels there can be for Sam@example.org: no limit.",
-        "operator set how many invite-only channels there can be for Sam@example.org: the server's number.",
+        "operator set how many private channels there can be for Sam@example.org: 40.",
+        "operator set how many private channels there can be for Sam@example.org: no limit.",
+        "operator set how many private channels there can be for Sam@example.org: the server's number.",
     ] {
         assert!(record.contains(line), "{line}: {record}");
     }

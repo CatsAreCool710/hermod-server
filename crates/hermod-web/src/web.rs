@@ -1612,7 +1612,7 @@ async fn admin_view(state: &AppState, s: &TokenUse, f: Flash) -> Response {
 
             section class="card" {
                 h2 { "Members per channel" }
-                p { "A channel's members are the accounts that opened it in the last " (hermod_proto::ACTIVE_MEMBER_DAYS) " days, from this server or another. An invite-only channel can have " (limit_words(rules.private_members)) " and a public channel " (limit_words(rules.public_members)) ", unless you give a public channel its own number here. Those who are members already stay." }
+                p { "A channel's members are the accounts that opened it in the last " (hermod_proto::ACTIVE_MEMBER_DAYS) " days, from this server or another. A private channel can have " (limit_words(rules.private_members)) " and a public channel " (limit_words(rules.public_members)) ", unless you give a public channel its own number here. Those who are members already stay." }
                 @if channels.is_empty() {
                     p { "This server has no channels." }
                 } @else {

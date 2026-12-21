@@ -5653,7 +5653,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
         },
     )
     .await;
-    error_saying(&mut kim.ws, "is invite-only").await;
+    error_saying(&mut kim.ws, "This channel is private.").await;
 
     // Banned, Ana is put out and kept out.
     send_room(
@@ -5727,7 +5727,7 @@ async fn invite_only_channels_are_moderated_but_never_listed() {
         },
     )
     .await;
-    error_saying(&mut kim.ws, "not invite-only").await;
+    error_saying(&mut kim.ws, "This channel is not private.").await;
 
     for reach in [hermod_proto::Reach::Local, hermod_proto::Reach::Federated] {
         let lobby = RoomKey::for_channel("Lobby", "example.org", reach);
@@ -6173,7 +6173,7 @@ async fn channels_move_to_a_new_key() {
                     });
                 }
             }),
-            "invite-only",
+            "A channel without a public name must be private.",
         ),
         (
             move_request(&kim.challenge, &admin, &room, &contact, None, 1, 2, b"x"),
@@ -7923,7 +7923,7 @@ async fn owners_say_who_makes_channels_and_how_many() {
     .await;
     error_saying(
         &mut sam.ws,
-        "Only server staff can create invite-only channels here.",
+        "Only server staff can create private channels here.",
     )
     .await;
     private_channel(&mut kim, &key, &admin).await;
@@ -9692,7 +9692,7 @@ async fn admins_and_owners_alone_make_channels_where_the_server_says_so() {
     send_room(&mut sam.ws, create).await;
     error_saying(
         &mut sam.ws,
-        "Only the server's Admins and Owners can create invite-only channels here.",
+        "Only the server's Admins and Owners can create private channels here.",
     )
     .await;
     assert!(!channel_limits(&mut sam.ws).await.1.allowed);
@@ -9732,7 +9732,7 @@ async fn invite_only_channels_come_from_each_accounts_pool() {
     )
     .await;
     let mut sam = connect(&server.url, "Sam").await;
-    let full = "You have 2 invite-only channels, the most this server allows one account. Deleting one frees a slot.";
+    let full = "You have 2 private channels, the most this server allows one account. Deleting one frees a slot.";
     // What Sam makes, by the room ids.
     let mut made = Vec::new();
     async fn make(db: &Db, person: &mut Person) -> Result<String, String> {
@@ -9786,7 +9786,7 @@ async fn invite_only_channels_come_from_each_accounts_pool() {
     made.push(make(&server.db, &mut sam).await.unwrap());
     assert_eq!(
         make(&server.db, &mut sam).await.unwrap_err(),
-        "You have 3 invite-only channels, the most this server allows one account. Deleting one frees a slot."
+        "You have 3 private channels, the most this server allows one account. Deleting one frees a slot."
     );
     assert_eq!(channel_limits(&mut sam.ws).await.1.most, 3);
     // Back on the server's number, he is over it until he deletes two.
@@ -9836,7 +9836,7 @@ async fn invite_only_channels_come_from_each_accounts_pool() {
             name: "Kim".into(),
             most: Some(9),
         },
-        "You cannot set the number of invite-only channels of your own account.",
+        "You cannot set the number of private channels of your own account.",
     )
     .await;
     let record = server.db.audit_about("Sam@example.org", 10).await.unwrap();
@@ -10180,7 +10180,7 @@ async fn an_invite_only_channel_takes_new_members_only_with_a_ticket() {
         &mut sam.ws,
         &talk.id(),
         "create_ticket",
-        "invite-only channel",
+        "Invite links with a limit are for a private channel you have open.",
     )
     .await;
 
@@ -10970,7 +10970,7 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
         &mut ana,
         &lobby.id(),
         "list_channel",
-        "Only an invite-only channel",
+        "Only a private channel you have open can be on the public list.",
     )
     .await;
     list_as(&mut ana, &nobody, &key, "General", None).await;
@@ -10978,7 +10978,7 @@ async fn an_owner_puts_an_invite_only_channel_on_the_public_list_and_takes_it_of
         &mut ana,
         &room,
         "list_channel",
-        "Only an invite-only channel",
+        "Only a private channel you have open can be on the public list.",
     )
     .await;
 

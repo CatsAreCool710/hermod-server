@@ -510,7 +510,7 @@ of its own:
   encrypted; who created each channel, which accounts opened each in the
   last 30 days, whom the server's Moderators blocked from each, and
   the servers you let into each with `channel allow-server`.
-- The public list: for each invite-only channel on it, the name and
+- The public list: for each private channel on it, the name and
   description its Owner wrote, who listed it and when. And the requests
   to join each: the asker's address, when they asked and, for 24 hours
   after, when it was answered.
@@ -751,12 +751,12 @@ from the apps.
 
 ## Channels and rooms
 
-The server knows public channels by name. An invite-only channel has no
+The server knows public channels by name. A private channel has no
 name on the server, only a room id, unless its Owner puts it on
 [the public list](#the-public-list).
 
 Public names use a separate room id calculation. Creating a public
-channel or moving one to a name cannot take an invite-only channel's
+channel or moving one to a name cannot take a private channel's
 room, even if both use the same key. The server derives a private id
 from the public authentication key sent with creation.
 
@@ -797,7 +797,7 @@ A channel is on this server only, or open to other servers.
   servers yours talks to can find it and join it.
 
 New channels are on this server only. That is the default, and it holds
-for public and for invite-only channels. The person who creates a
+for public and for private channels. The person who creates a
 channel can open it to other servers as they create it, and one of the
 channel's Owners can open it later, from an app. Opening a channel moves
 it to a new room and changes its address from `&General` to
@@ -825,7 +825,7 @@ only."
 
 A server has one public channel of a name. `&General` and
 `#General@example.org` cannot both exist, however the name is
-capitalized, and neither can exist beside an invite-only channel that
+capitalized, and neither can exist beside a private channel that
 is on the public list as General.
 
 A server also takes no public name, and no name for the public list,
@@ -836,7 +836,7 @@ zero for the letter O, and r and n for m, give the same skeleton. Letter
 case does not matter. The person is told "That name looks too much like
 Help, which already exists." The server keeps the skeleton beside each
 name.
-Invite-only channels that are not on the public list are not compared:
+Private channels that are not on the public list are not compared:
 the server does not know their names. To keep one name from being
 used at all, a server Admin blocks it from an app: `server block NAME`
 in the terminal clients.
@@ -882,10 +882,10 @@ tickets, reset groups or purge conversations.
 
 Every account on your server can ask it for its public list of
 channels. The list has every public channel, by name. It also has the
-invite-only channels that their Owners put there, each with the name
+private channels that their Owners put there, each with the name
 and the short description its Owner wrote.
 
-An invite-only channel on the list is still invite-only. Its key is
+A private channel on the list is still private. Its key is
 random and your server does not have it, what is said in it is
 end-to-end encrypted, it counts under `private_members` and
 `private_per_account`, and it takes a new member only with an invite
@@ -912,7 +912,7 @@ already." A blocked channel name cannot be listed either. A description
 has at most 200 characters on one line. The list holds at most 500
 channels for one request.
 
-Someone who sees a listed invite-only channel can ask to join it. Your
+Someone who sees a listed private channel can ask to join it. Your
 server keeps the request, which is the asker's address and the time, and
 shows it to the channel's Admins and Owners when they have the channel
 open. It shows it to nobody else. An Admin lets the person in by sending
@@ -958,9 +958,9 @@ limit from the admin page. Current members keep their places when
 the number drops. Use 0 for unlimited or leave the field empty to
 follow the server setting.
 
-### Invite links to an invite-only channel
+### Invite links to a private channel
 
-An invite-only channel takes a new member only with an invite link that
+A private channel takes a new member only with an invite link that
 your server knows. A link holds the channel's key and a join ticket. The
 app that makes a link tells your server the hash of the ticket, how long
 the link lasts, how many accounts it lets in, and a label if the person
@@ -984,7 +984,7 @@ Your server never sees a ticket. The app of whoever joins with a link
 signs for it twice: with the account's key, and with the ticket's key.
 Your server checks the second signature against the public half that
 the link's maker signed. So a copy of your database lets nobody into
-an invite-only channel.
+a private channel.
 
 - From someone on the channel's staff, your server takes a link only if
   the signature is by a key on the channel's signed staff list, and
@@ -1051,7 +1051,7 @@ The operator cannot list tickets or revoke them individually.
 
 ### Guest passes
 
-A join ticket to an invite-only channel can be a guest pass: its maker
+A join ticket to a private channel can be a guest pass: its maker
 gives it a length, at most 30 days, and whoever joins with it is a
 member for that long, counted from joining. Your server keeps the end
 with the membership and tells the channel's members who is a guest
@@ -1201,9 +1201,9 @@ revokes their own links in their app. Nothing about a contact link is
 written to the log or the audit record. See
 [what the server stores](privacy-for-operators.md).
 
-### What an invite-only channel with a widely shared link is
+### What a private channel with a widely shared link is
 
-An invite-only channel whose link is posted where anyone can find it
+A private channel whose link is posted where anyone can find it
 works like a public channel that your server cannot see into. Your
 server does not know its name and cannot read or hear anything in it.
 You cannot moderate what is said there. Its moderation rests on four
@@ -1227,7 +1227,7 @@ or deletion. A contact report has no such power.
 While a channel is suspended:
 
 - The server opens it for nobody: not its members, not its Owners and
-  not your staff. This is the same for public and invite-only channels.
+  not your staff. This is the same for public and private channels.
 - Everyone who has it open is put out and told "An Admin of example.org
   suspended General. Nobody can open it until the suspension is lifted.
   It stays in your channels, with its history.", with your server's
@@ -1294,7 +1294,7 @@ banned person is told.
 
 A running server follows each of these within 5 seconds, without a
 restart. The commands need the channel's name, so they work on public
-channels only. The staff of an invite-only channel set its list from
+channels only. The staff of a private channel set its list from
 the app. Your list moves with a channel that its Owner moves to a new
 key, and goes when the channel is deleted. Neither list lets in a
 server that yours does not talk to: see
@@ -1393,17 +1393,17 @@ note itself is encrypted for that person. Neither server can read it.
 Other servers can look up the accounts and public channels on yours:
 each account's public keys, device certificates, signed device list and
 encrypted profile, and each public channel's name. That is what your
-own people get from the directory. An invite-only channel is not shown
+own people get from the directory. A private channel is not shown
 to them unless its Owner put it on [the public list](#the-public-list).
 
 A server yours talks to can ask for your server's public list. It is
-given the public channels by name and the listed invite-only channels
+given the public channels by name and the listed private channels
 with their names and descriptions. A channel that does not take people
 from that server, by its rules or by `channel allow-server`, is left
 out, and looking it up answers that there is no such channel. A request
 for the list counts as one lookup under `lookups_per_minute`.
 
-When someone on another server asks to join a listed invite-only channel
+When someone on another server asks to join a listed private channel
 on yours, your server learns that person's address and which channel
 they ask for, and keeps the request as it keeps one from its own people.
 Each request counts as a note under `notes_per_minute` and
@@ -1415,7 +1415,7 @@ list: only your own accounts list channels on yours.
 ### Conversations across servers
 
 Every conversation is hosted by one server. A public channel is hosted
-by the server it is on. An invite-only channel is hosted by the server
+by the server it is on. A private channel is hosted by the server
 of whoever made it. A conversation between two contacts is hosted by
 the server of whoever added the other first.
 
@@ -1881,7 +1881,7 @@ restarts. The ones that depend on the server's size are in
   a refused admission. A retry that recovers a saved result costs
   no extra change. New rooms have their own daily limit.
 - **Reports**: 10 an hour per account.
-- **Channels**: besides `[channels] private_per_account` for invite-only ones, at most 100
+- **Channels**: besides `[channels] private_per_account` for private ones, at most 100
   channels created in all per account, staff aside.
 - **Other servers**, with federation on: 20 signed requests a second from
   one server, after a burst of 200; 600 lookups of accounts and public

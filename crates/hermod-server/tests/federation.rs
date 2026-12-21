@@ -7019,7 +7019,7 @@ async fn an_account_of_another_server_uses_none_of_this_servers_channels() {
     .await;
     assert_eq!(
         refused(&mut kim).await,
-        "You have 1 invite-only channels, the most this server allows one account. Deleting one frees a slot."
+        "You have 1 private channel, the most this server allows one account. Deleting one frees a slot."
     );
     // Sam joins hers. That uses none of her pool, and what he made at
     // home is counted there alone, against his own server's number.

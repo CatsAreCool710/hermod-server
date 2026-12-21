@@ -55,7 +55,7 @@ pub fn is_about(about: &str, wanted: &str, domain: &str) -> bool {
 pub fn about_words(about: &ReportAbout) -> String {
     match about {
         ReportAbout::Person { address } | ReportAbout::Channel { address } => address.clone(),
-        ReportAbout::PrivateChannel { .. } => "an invite-only channel".into(),
+        ReportAbout::PrivateChannel { .. } => "a private channel".into(),
     }
 }
 
@@ -169,12 +169,17 @@ pub fn item_words(n: usize, item: &ReportedItem) -> String {
 
 /// One line of `audit list`.
 pub fn audit_line(e: &AuditEntry) -> String {
+    // The stored action identifies a kind of record. Only its display label changes.
+    let action = match e.action.as_str() {
+        crate::actions::did::PRIVATE_CHANNELS => "set how many private channels there can be for",
+        other => other,
+    };
     let mut line = format!(
         "{}. {}: {} {} {}",
         e.id,
         when(e.at),
         e.admin,
-        e.action,
+        action,
         e.about
     );
     if let Some(report) = &e.report {
@@ -423,9 +428,25 @@ mod tests {
             "someone on example.net, who is not named"
         );
         assert_eq!(first, k.report.summary());
-        assert_eq!(about_words(&k.report.about), "an invite-only channel");
+        assert_eq!(about_words(&k.report.about), "a private channel");
         k.report.from = "bo@example.net".into();
         assert_eq!(first, k.report.summary());
+    }
+
+    #[test]
+    fn a_recorded_pool_change_uses_the_channel_label_shown_in_the_apps() {
+        let entry = AuditEntry {
+            id: 7,
+            at: 1_765_400_000,
+            admin: "operator".into(),
+            action: crate::actions::did::PRIVATE_CHANNELS.into(),
+            about: "Kim@example.org".into(),
+            report: None,
+            detail: "2".into(),
+        };
+        assert!(audit_line(&entry).ends_with(
+            "operator set how many private channels there can be for Kim@example.org: 2."
+        ));
     }
 
     #[test]

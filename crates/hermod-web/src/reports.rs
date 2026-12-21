@@ -412,11 +412,11 @@ fn account_forms(s: &TokenUse, action: &str, name: &str, here: bool) -> Markup {
             form method="post" action=(action) {
                 (hidden("private-channels"))
                 div class="field" {
-                    label for="pool-amount" { "Invite-only channels " (name) " can have" }
-                    p class="hint" id="pool-hint" { "The most invite-only channels this account can have made and still have. 0 is no limit. Leave it empty to follow the server's number." }
+                    label for="pool-amount" { "Private channels " (name) " can have" }
+                    p class="hint" id="pool-hint" { "The most private channels this account can have made and still have. 0 is no limit. Leave it empty to follow the server's number." }
                     input type="number" id="pool-amount" name="amount" min="0" max=(hermod_proto::MOST_CHANNEL_LIMIT) aria-describedby="pool-hint";
                 }
-                button type="submit" { "Set the number of invite-only channels" }
+                button type="submit" { "Set the number of private channels" }
             }
         }
     }
@@ -501,7 +501,7 @@ fn account_request(
                 Ok(most) if most <= hermod_proto::MOST_CHANNEL_LIMIT => Some(most),
                 _ => {
                     return Some(Err(
-                        "Give a number of invite-only channels, 0 for no limit, or leave the field empty for the server's number.".into(),
+                        "Give a number of private channels, 0 for no limit, or leave the field empty for the server's number.".into(),
                     ));
                 }
             };
@@ -520,7 +520,7 @@ fn pool_words(own: Option<u32>, server: u32, staff: bool) -> String {
         (_, None, 0) => "The server sets no limit.".to_string(),
         (_, None, server) => format!("The most it can have is {server}, the server's number."),
     };
-    format!("Invite-only channel limit. {most}")
+    format!("Private channel limit. {most}")
 }
 
 const TRY_AGAIN: &str = "Something went wrong. Reload the page and try again.";
@@ -923,11 +923,11 @@ mod tests {
         }
         assert_eq!(
             pool_words(None, 25, false),
-            "Invite-only channel limit. The most it can have is 25, the server's number."
+            "Private channel limit. The most it can have is 25, the server's number."
         );
         assert_eq!(
             pool_words(Some(40), 25, false),
-            "Invite-only channel limit. An Admin set the most it can have to 40."
+            "Private channel limit. An Admin set the most it can have to 40."
         );
         assert!(pool_words(Some(0), 25, false).ends_with("An Admin gave it no limit."));
         assert!(pool_words(None, 0, false).ends_with("The server sets no limit."));

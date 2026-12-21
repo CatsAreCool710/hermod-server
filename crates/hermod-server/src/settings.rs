@@ -345,19 +345,19 @@ fn describe_channels(before: &ChannelRules, after: &ChannelRules) -> Vec<String>
     }
     if before.private != after.private {
         said.push(format!(
-            "Invite-only channels can now be created by {}.",
+            "Private channels can now be created by {}.",
             makers_words(after.private)
         ));
     }
     if before.private_per_account != after.private_per_account {
         said.push(format!(
-            "Invite-only channels per account: {}.",
+            "Private channels per account: {}.",
             limit_words(after.private_per_account)
         ));
     }
     if before.private_members != after.private_members {
         said.push(format!(
-            "Members per invite-only channel: {}.",
+            "Members per private channel: {}.",
             limit_words(after.private_members)
         ));
     }
@@ -492,14 +492,8 @@ mod tests {
             said.contains("Private channels can now be listed by everyone."),
             "{said}"
         );
-        assert!(
-            said.contains("Invite-only channels per account: 3."),
-            "{said}"
-        );
-        assert!(
-            said.contains("Members per invite-only channel: 50."),
-            "{said}"
-        );
+        assert!(said.contains("Private channels per account: 3."), "{said}");
+        assert!(said.contains("Members per private channel: 50."), "{said}");
         assert!(
             said.contains("Members per public channel: no limit."),
             "{said}"

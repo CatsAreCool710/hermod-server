@@ -3225,7 +3225,7 @@ async fn handle_inner(
                     press: None,
                     room: None,
                     request: None,
-                    message: makers_refusal(state.settings().channels.private, "invite-only"),
+                    message: makers_refusal(state.settings().channels.private, "private"),
                 }));
             }
             // Only a room nobody uses yet: otherwise anyone who knew a
@@ -4685,9 +4685,9 @@ async fn handle_inner(
                     room: None,
                     request: None,
                     message: if rules.private {
-                        "This channel is not invite-only.".into()
+                        "This channel is not private.".into()
                     } else {
-                        "This channel is invite-only.".into()
+                        "This channel is private.".into()
                     },
                 });
                 return Ok(());
@@ -5492,9 +5492,9 @@ async fn handle_inner(
             }
             if rules.private != name.is_none() {
                 return Ok(send(err(if rules.private {
-                    "A public channel cannot be invite-only.".into()
+                    "A public channel cannot be private.".into()
                 } else {
-                    "A channel without a public name must be invite-only.".into()
+                    "A channel without a public name must be private.".into()
                 })));
             }
             // The chain of rosters goes along: it names the room the
@@ -5761,7 +5761,7 @@ async fn is_channel_room(db: &crate::Db, room: &str) -> anyhow::Result<bool> {
 
 /// Said to a request about the public list for a room that cannot be
 /// on it: one the connection has not open, or no invite-only channel.
-const LIST_NOT_HERE: &str = "Only an invite-only channel you have open can be on the public list.";
+const LIST_NOT_HERE: &str = "Only a private channel you have open can be on the public list.";
 
 /// How many channels of the public list are read at a time.
 const LIST_PAGE: u32 = 200;
@@ -5939,8 +5939,7 @@ async fn tell_admins_of_requests(state: &AppState, room: &str) -> anyhow::Result
 
 /// Said to a request about join tickets for a room that has none: one
 /// the connection has not open, or that is no invite-only channel.
-const TICKETS_NOT_HERE: &str =
-    "Invite links with a limit are for an invite-only channel you have open.";
+const TICKETS_NOT_HERE: &str = "Invite links with a limit are for a private channel you have open.";
 
 /// The rules of the invite-only channel in `room`, which `conn` has
 /// open: what a request about its join tickets goes by. None if the

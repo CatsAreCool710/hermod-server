@@ -312,12 +312,12 @@ pub async fn set_private_channels(
         Ok(account) => account,
         Err(problem) => return Ok(Err(problem)),
     };
-    if let Err(problem) = by.may(&account, "set the number of invite-only channels of") {
+    if let Err(problem) = by.may(&account, "set the number of private channels of") {
         return Ok(Err(problem));
     }
     if most.is_some_and(|most| most > hermod_proto::MOST_CHANNEL_LIMIT) {
         return Ok(Err(format!(
-            "An account can have at most {} invite-only channels, or 0 for no limit.",
+            "An account can have at most {} private channels, or 0 for no limit.",
             hermod_proto::MOST_CHANNEL_LIMIT
         )));
     }
@@ -327,20 +327,20 @@ pub async fn set_private_channels(
         None => (
             "the server's number".to_string(),
             format!(
-                "{} can have as many invite-only channels as the server allows everyone.",
+                "{} can have as many private channels as the server allows everyone.",
                 account.username
             ),
         ),
         Some(0) => (
             "no limit".to_string(),
             format!(
-                "{} can have any number of invite-only channels.",
+                "{} can have any number of private channels.",
                 account.username
             ),
         ),
         Some(most) => (
             most.to_string(),
-            format!("{} can have {most} invite-only channels.", account.username),
+            format!("{} can have {most} private channels.", account.username),
         ),
     };
     db.audit(&by.name(), did::PRIVATE_CHANNELS, &about, None, &detail)
@@ -414,7 +414,7 @@ pub async fn restrict(
             (
                 format!("{}@{}", account.username, by.domain),
                 format!(
-                    "{} is kept out of public channels until you let them back in. Contacts and invite-only channels are not touched.",
+                    "{} is kept out of public channels until you let them back in. Contacts and private channels are not touched.",
                     account.username
                 ),
             )

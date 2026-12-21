@@ -446,7 +446,7 @@ renewal or the verified admission if it is newer. A device
 
 A public lookup returns the Owner-signed starting staff list and its
 signed successors. A client joining by name waits if the server cannot
-supply a verifiable chain. Listing an invite-only channel publishes
+supply a verifiable chain. Listing a private channel publishes
 neither these records nor a ticket. This applies across servers too.
 A channel opened to other servers keeps its original local creation.
 The host verifies that the signed policy is for the new public room
@@ -461,16 +461,16 @@ Public channels belong to the server. Only its Admins and Owners create
 them, even when everyone may list a private channel. A channel keeps
 its kind when it changes key or opens to other servers.
 
-- `public` controls who may put an invite-only channel on the
+- `public` controls who may put a private channel on the
   [public list](operating.md#the-public-list). It defaults to `"staff"`.
-- `private` controls who may create invite-only channels. It defaults to
+- `private` controls who may create private channels. It defaults to
   `"everyone"`. Both settings take `"everyone"`, `"staff"`, `"admins"`
   (Admins and Owners) or `"nobody"`.
-- `private_per_account` (`25` to start with): the most invite-only
+- `private_per_account` (`25` to start with): the most private
   channels one account may have created and still have, at most 100,000;
   `0` is no limit. It does not count public channels. Staff are not
   limited. Deleting a channel frees its slot. At the limit, the person
-  reads "You have 25 invite-only channels, the most this server allows
+  reads "You have 25 private channels, the most this server allows
   one account. Deleting one frees a slot." An Admin can give one account
   its own number with `hermod-server user channels NAME N`; see
   [account commands](accounts.md#account-commands).
@@ -480,7 +480,7 @@ Separately, each account outside the staff may create at most 100
 channels in all. Deleting one does not give one of those back.
 
 - `private_members` (`100` to start with): the most members one
-  invite-only channel may have, at most 100,000; `0` is no limit.
+  private channel may have, at most 100,000; `0` is no limit.
 - `public_members` (`1000` to start with): the most members one public
   channel may have, at most 100,000; `0` is no limit.
 
@@ -490,7 +490,7 @@ servers count too: the server that hosts a channel holds it to its own
 number, whatever number the other servers have. When a channel has that
 many members, an account that is not one of them does not get in, and
 its app says "General is full: it has 100 members, the most this server
-allows." For an invite-only channel, only someone who holds one of its
+allows." For a private channel, only someone who holds one of its
 join tickets, or is on its staff, is told so: its key alone is answered
 as it is when there is room, with a request for a ticket. Those who are
 members already keep opening it. Lowering a number
@@ -506,7 +506,7 @@ A member's place is free again in these cases:
   even if the channel then has more members than its number: nobody is
   put out to make room.
 - The account does not open the channel for 30 days.
-- One of the channel's staff kicks the account from an invite-only
+- One of the channel's staff kicks the account from a private
   channel.
 
 Kicking someone from a public channel does not free their place: a
@@ -516,7 +516,7 @@ place away for good is what a ban does, and only an Admin or Owner
 bans. If a kick freed the place, a Moderator's kick in a full public
 channel would work as a ban until someone else left.
 
-Kicking someone from an invite-only channel ends their membership,
+Kicking someone from a private channel ends their membership,
 whether or not they are connected. Their place is free and the invite
 links they made end. They come back only with a new invite link: the
 link they joined with before does not let them in again, even if it

@@ -1399,7 +1399,7 @@ async fn private_report_html_never_has_a_routing_id_or_an_unverified_action() {
     for path in ["/admin/reports".to_owned(), format!("/admin/reports/{id}")] {
         let (status, page) = site.get(&path, Some(&who)).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(page.contains("an invite-only channel"));
+        assert!(page.contains("a private channel"));
         assert!(!page.contains(&room));
         assert!(
             !page.contains("channel-suspend")
