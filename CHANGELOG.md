@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Recuse a public channel's staff even for reports from the directory. Hide report activity from ineligible reviewers and remove a deleted reporter's address from the attached speaker fields.
+
 - Create a new account and its staff role in one database write. The systemd example now creates an Owner.
 
 - Register shutdown handlers before binding the listeners and telling systemd the server is ready.

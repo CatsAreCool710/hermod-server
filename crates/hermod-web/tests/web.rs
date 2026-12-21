@@ -1111,6 +1111,21 @@ async fn a_report_about_a_staff_member_is_not_on_their_pages() {
     assert!(!own.contains(&id) && !own.contains("(report"), "{own}");
     let (_, theirs) = site.get("/admin/accounts/Moe", Some(&root)).await;
     assert!(theirs.contains(&id), "{theirs}");
+
+    // Peers of the subject cannot review the report. Nor can Sam,
+    // who filed it, even after becoming an Admin.
+    site.db.create_user("Ana", PASSWORD).await.unwrap();
+    site.db.set_moderator("Ana", true).await.unwrap();
+    site.db.set_admin("Sam", true).await.unwrap();
+    for viewer in ["Ana", "Sam"] {
+        let session = site.log_in(viewer).await;
+        let (status, page) = site.get("/admin/accounts/Moe", Some(&session)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!page.contains(&id) && !page.contains("(report"));
+    }
+    site.db.delete_report(&id).await.unwrap();
+    let (_, gone) = site.get("/admin/accounts/Moe", Some(&root)).await;
+    assert!(!gone.contains(&id));
 }
 
 #[tokio::test]

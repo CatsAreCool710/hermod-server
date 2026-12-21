@@ -105,25 +105,27 @@ pub async fn check_case(
     {
         return Ok(Err("That report is unavailable.".into()));
     }
-    let channel = match &r.about {
-        ReportAbout::PrivateChannel { room } if r.hub.is_none() => db.channel_by_room(room).await?,
-        ReportAbout::Channel { address }
-            if hermod_proto::split_channel(address)
-                .is_some_and(|(_, d)| d.eq_ignore_ascii_case(domain)) =>
-        {
-            match &r.room {
-                Some(room) => db.channel_by_room(room).await?,
-                None => None,
-            }
-        }
-        _ => None,
+    // The subject determines whose channel staff must be recused.
+    // A directory report has no conversation, and its optional
+    // attachments can belong to a different room. Include delisted names.
+    let rooms = match &r.about {
+        ReportAbout::PrivateChannel { room } if r.hub.is_none() => vec![room.clone()],
+        ReportAbout::Channel { address } => hermod_proto::split_channel(address)
+            .filter(|(_, host)| host.eq_ignore_ascii_case(domain))
+            .map(|(name, _)| crate::db::name_rooms(name, domain).to_vec())
+            .unwrap_or_default(),
+        _ => Vec::new(),
     };
-    if channel
-        .and_then(|(_, c)| c)
-        .and_then(|c| c.admins(None))
-        .is_some_and(|a| a.roster.level_of(&address).is_some())
-    {
-        return Ok(Err("That report is unavailable.".into()));
+    for room in rooms {
+        if db
+            .channel_by_room(&room)
+            .await?
+            .and_then(|(_, state)| state)
+            .and_then(|c| c.admins(None))
+            .is_some_and(|a| a.roster.level_of(&address).is_some())
+        {
+            return Ok(Err("That report is unavailable.".into()));
+        }
     }
     may_handle(db, actor, &r.about, domain).await
 }

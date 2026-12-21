@@ -739,17 +739,25 @@ async fn account_view(state: &AppState, s: &TokenUse, name: &str, f: Flash) -> R
         Err(e) => return internal(e),
     };
     let address = format!("{}@{}", account.username, state.config().domain);
-    let (restricted, mut earlier) =
+    let (restricted, earlier) =
         match tokio::try_join!(db.is_restricted(account.id), db.audit_about(&address, 50)) {
             Ok(both) => both,
             Err(e) => return internal(e),
         };
-    // A report about the viewer is not shown to them, and so not what
-    // the staff did with it either: that there was one, and who
-    // handled it.
-    if hermod_proto::user_key(&s.account.username) == hermod_proto::user_key(&account.username) {
-        earlier.retain(|entry| entry.report.is_none());
+    // Report activity has exactly the audience of the report itself.
+    // A removed or expired case grants no access to its audit details.
+    let mut visible = Vec::new();
+    for entry in earlier {
+        if let Some(id) = entry.report.as_deref() {
+            match db.report(id).await {
+                Ok(Some(case)) if permitted(state, s, &case).await => {}
+                Ok(_) => continue,
+                Err(e) => return internal(e),
+            }
+        }
+        visible.push(entry);
     }
+    let earlier = visible;
     let now = hermod_server::history::now();
     let pool = match db.private_channels_most(account.id).await {
         Ok(own) => pool_words(

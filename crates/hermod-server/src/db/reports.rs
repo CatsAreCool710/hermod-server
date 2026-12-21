@@ -1079,6 +1079,32 @@ impl Db {
             .bind(user_id)
             .execute(&mut **tx)
             .await?;
+        // The reporter may have included their own lines alongside
+        // someone else's. Preserve the selected content and other
+        // speakers. Only structured attribution belongs to the account.
+        let kept: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT id,from_address,items FROM reports WHERE reporter=? AND items!='[]'",
+        )
+        .bind(user_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (id, from, json) in kept {
+            let mut items: Vec<ReportedItem> = serde_json::from_str(&json)?;
+            let mut changed = false;
+            for item in &mut items {
+                if hermod_proto::same_address(&item.from, &from) {
+                    item.from.clear();
+                    changed = true;
+                }
+            }
+            if changed {
+                sqlx::query("UPDATE reports SET items=? WHERE id=?")
+                    .bind(serde_json::to_string(&items)?)
+                    .bind(id)
+                    .execute(&mut **tx)
+                    .await?;
+            }
+        }
         sqlx::query("UPDATE reports SET from_address = '', reporter = NULL WHERE reporter = ?")
             .bind(user_id)
             .execute(&mut **tx)
@@ -1712,6 +1738,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_public_channels_staff_are_recused_even_without_its_room() {
+        use crate::db::public;
+        use hermod_proto::Reach;
+        for reach in [Reach::Local, Reach::Federated] {
+            let db = Db::open_in_memory().await.unwrap();
+            let creator = public::operator(&db).await;
+            let owner = db.account_by_id(creator).await.unwrap().unwrap();
+            let staff = public::staff("Lobby", "example.org", reach);
+            db.create_channel("Lobby", "example.org", &staff, creator, reach)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let about = ReportAbout::Channel {
+                address: "#Lobby@EXAMPLE.ORG".into(),
+            };
+            let mut report = row(ID, None, &about, &[]);
+            report.from = "sam@example.org";
+            db.add_report(&report).await.unwrap();
+            let mut kept = db.report(ID).await.unwrap().unwrap();
+            for room in [
+                None,
+                Some(hermod_proto::channel_room_id("Other", "example.org", reach)),
+            ] {
+                kept.report.room = room;
+                assert!(
+                    crate::reports::check_case(&db, &owner, &kept, "example.org")
+                        .await
+                        .unwrap()
+                        .is_err()
+                );
+            }
+            kept.report.about = ReportAbout::Channel {
+                address: "#Lobby@example.net".into(),
+            };
+            assert!(
+                crate::reports::check_case(&db, &owner, &kept, "example.org")
+                    .await
+                    .unwrap()
+                    .is_ok()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn deleting_an_account_deletes_its_open_reports_and_unnames_the_rest() {
         let db = Db::open_in_memory().await.unwrap();
         let kim = db.create_user("Kim", "correct horse").await.unwrap().id;
@@ -1720,7 +1791,9 @@ mod tests {
         db.add_report(&row(&open, Some(kim), &about, &[]))
             .await
             .unwrap();
-        db.add_report(&row(&resolved, Some(kim), &about, &[]))
+        let mut attached = items();
+        attached[0].from = "KIM@EXAMPLE.ORG".into();
+        db.add_report(&row(&resolved, Some(kim), &about, &attached))
             .await
             .unwrap();
         db.resolve_report(&resolved, ReportOutcome::Acted, "operator", 150)
@@ -1741,6 +1814,9 @@ mod tests {
         let kept = db.report(&resolved).await.unwrap().unwrap();
         assert_eq!(kept.reporter, None);
         assert_eq!(kept.report.from, "");
+        assert!(kept.report.items[0].from.is_empty());
+        assert!(kept.report.items[0].kind == attached[0].kind);
+        assert_eq!(kept.report.items[1].from, "sam@example.org");
         assert!(db.reviewed_untold(None).await.unwrap().is_empty());
         // The one passed on is withdrawn, holds nothing and names
         // nobody, and the other server is still to be told.

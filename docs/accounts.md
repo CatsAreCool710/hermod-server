@@ -461,6 +461,9 @@ or channel. An Admin or Owner can review a case about a Moderator.
 A case about an Admin needs an Owner. A case about an Owner needs
 another Owner. If nobody qualifies the case stays unavailable until
 an eligible reviewer exists or the retention period ends.
+This includes reports filed from a public directory or with items
+from another conversation. Report activity on the staff account page
+follows the same rule. When the case expires, that activity is hidden.
 
 #### Resolving, withdrawing and deleting
 
@@ -512,7 +515,8 @@ The [`[reports]`](configuration.md#reports) section sets these.
   what happened, the dates and the outcome. It is deleted 365 days
   after the report was resolved or withdrawn (`summary_days`).
 - When an account is deleted, its open reports are deleted, and its
-  name is taken out of what the server remembers of its other reports.
+  address is removed from the headers and the speaker fields of its
+  other reports. This does not edit the words the reporter chose to send.
 
 #### The record of what the staff did
 
