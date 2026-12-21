@@ -574,9 +574,25 @@ pub enum AuthError {
     Internal(#[from] anyhow::Error),
 }
 
+/// Counters shared only by copies of an in-memory test server's database.
+/// A waiter never needs to know a room, account or subscription.
+#[doc(hidden)]
+#[derive(Clone, Copy, Default)]
+pub struct TestProgress {
+    pub room_wakes: u64,
+    pub links_closed: u64,
+    #[cfg(test)]
+    pub(crate) voice_frames: u64,
+    #[cfg(test)]
+    pub(crate) voice_drops: u64,
+    #[cfg(test)]
+    pub(crate) barred_links: u64,
+}
+
 #[derive(Clone)]
 pub struct Db {
     pool: SqlitePool,
+    progress: Option<tokio::sync::watch::Sender<TestProgress>>,
     pub(crate) commits: crate::throttle::CommitLimit,
     permits: groups::permits::Permits,
     #[cfg(test)]
@@ -603,6 +619,7 @@ impl Db {
     fn from_pool(pool: SqlitePool) -> Self {
         Self {
             pool,
+            progress: None,
             permits: Default::default(),
             #[cfg(test)]
             writers: Default::default(),
@@ -854,9 +871,25 @@ impl Db {
             .max_connections(1)
             .connect_with(options)
             .await?;
-        let db = Db::from_pool(pool);
+        let mut db = Db::from_pool(pool);
+        db.progress = Some(tokio::sync::watch::channel(TestProgress::default()).0);
         db.migrate().await?;
         Ok(db)
+    }
+
+    pub(crate) fn record_progress(&self, record: impl FnOnce(&mut TestProgress)) {
+        if let Some(progress) = &self.progress {
+            progress.send_modify(record);
+        }
+    }
+
+    /// Test-only progress, never enabled for a database on disk.
+    #[doc(hidden)]
+    pub fn test_progress(&self) -> tokio::sync::watch::Receiver<TestProgress> {
+        self.progress
+            .as_ref()
+            .expect("in-memory database")
+            .subscribe()
     }
 
     pub(crate) async fn migrate(&self) -> anyhow::Result<()> {

@@ -1812,6 +1812,8 @@ impl Federation {
                 .is_hub_room(room, hub, now() - FOLLOWER_SECONDS)
                 .await?
         {
+            // No delivery task will run for this request.
+            state.db.record_progress(|p| p.room_wakes += 1);
             return Ok(());
         }
         // Each device is woken at most once a while about the hub's rooms

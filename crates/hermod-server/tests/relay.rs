@@ -2797,7 +2797,7 @@ async fn notes_wait_in_the_inbox_and_reach_every_device() {
     .await;
     assert!(matches!(
         recv_room(&mut sam.ws).await,
-        RoomEvent::Error { .. }
+        RoomEvent::Error { message, .. } if message == "Could not send that to Nobody."
     ));
     for size in [hermod_proto::MAX_NOTE - 1, hermod_proto::MAX_NOTE + 1] {
         send_room(
@@ -2848,7 +2848,7 @@ async fn rooms_open_only_with_their_key() {
     send_room(&mut kim.ws, squat).await;
     assert!(matches!(
         recv_room(&mut kim.ws).await,
-        RoomEvent::Error { .. }
+        RoomEvent::Error { message, .. } if message == "You do not have access to that conversation."
     ));
     // Even an authenticated binding cannot read state after a failed Open.
     founder.state_denied(&key).await;
@@ -3345,7 +3345,7 @@ async fn talk_reaches_the_room_one_at_a_time() {
     .await;
     assert!(matches!(
         recv_room(&mut ana.ws).await,
-        RoomEvent::Error { .. }
+        RoomEvent::Error { request: Some(request), room: Some(id), press: Some(press), message, .. } if press == ana.ws.press && id == elsewhere.id() && request == "talk_start" && message == "Open the conversation first."
     ));
 }
 
@@ -4235,10 +4235,10 @@ async fn only_the_channel_admins_moderate() {
     )
     .await;
     assert!(matches!(
-        recv_room(&mut sam.ws).await,
-        RoomEvent::Error { room: Some(id), request: Some(action), edit:Some(got),press: None, .. }
-            if got==submission && id == room && action == "set_policy"
-    ));
+            recv_room(&mut sam.ws).await,
+    RoomEvent::Error { room: Some(id), request: Some(action), edit:Some(got),press: None, message }
+    if got==submission && id == room && action == "set_policy" && message == "Those rules are not signed by one of the channel's Admins or Owners, or they keep out someone with a higher role than the signer."
+        ));
     // Signed an hour ago, it does not work: a kick is acted on as it
     // is signed.
     send_room(
@@ -4256,7 +4256,7 @@ async fn only_the_channel_admins_moderate() {
     .await;
     assert!(matches!(
         recv_room(&mut sam.ws).await,
-        RoomEvent::Error { .. }
+        RoomEvent::Error { message, .. } if message == "Only channel staff can do that."
     ));
 
     // The admin's rules go to everyone; older ones are refused.
@@ -4414,7 +4414,7 @@ async fn channels_keep_banned_accounts_out() {
     .await;
     assert!(matches!(
         recv_room(&mut ana.ws).await,
-        RoomEvent::Error { .. }
+        RoomEvent::Error { request: Some(request), room: Some(id), press: Some(press), message, .. } if press == ana.ws.press && id == room && request == "talk_start" && message == "Open the conversation first."
     ));
 
     // Kim makes Sam's key an admin too, and then Sam's key takes Kim's
@@ -4519,10 +4519,11 @@ async fn channels_keep_banned_accounts_out() {
     let (_, stored) = server.db.channel_by_room(&room).await.unwrap().unwrap();
     assert_eq!(admins_of(&stored.unwrap()), [admin.public()]);
     // The admin taken off can do nothing more: not kick, not set rules.
+    let submission = hermod_proto::binding::Id::fresh();
     send_room(
         &mut kim.ws,
         RoomRequest::SetPolicy {
-            edit: hermod_proto::binding::Id::fresh(),
+            edit: submission,
             room: room.clone(),
             policy: next.sign_policy_under(&rules(4, &[]), 3),
         },
@@ -4530,7 +4531,7 @@ async fn channels_keep_banned_accounts_out() {
     .await;
     assert!(matches!(
         recv_room(&mut kim.ws).await,
-        RoomEvent::Error { .. }
+        RoomEvent::Error { request: Some(request), room: Some(id), edit: Some(got), message, .. } if id == room && request == "set_policy" && got == submission && message == "Those rules are not signed by one of the channel's Admins or Owners, or they keep out someone with a higher role than the signer."
     ));
     let open = ana.open_request(&channel, None);
     send_room(&mut ana.ws, open).await;
@@ -4599,6 +4600,7 @@ async fn sleeping_devices_get_encrypted_push() {
     })
     .await;
     let (endpoint, mut pushed) = push_service().await;
+    let mut progress = server.db.test_progress();
     let secret = p256::SecretKey::from_slice(&[7u8; 32]).unwrap();
     let p256dh = URL_SAFE_NO_PAD.encode(secret.public_key().to_sec1_point(false).as_bytes());
     let auth = [9u8; 16];
@@ -4655,10 +4657,16 @@ async fn sleeping_devices_get_encrypted_push() {
     assert!(matches!(recv_room(&mut phone).await,RoomEvent::Missed{turns,..} if turns.is_empty()));
     sam.talk_start(&room, b"").await;
     release(&mut sam.ws).await;
+    tokio::time::timeout(WAIT, progress.wait_for(|p| p.room_wakes == 1))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
-        tokio::time::timeout(Duration::from_millis(500), pushed.recv())
-            .await
-            .is_err()
+        matches!(
+            pushed.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "the listening phone was woken"
     );
 
     drop(phone);
@@ -4692,10 +4700,16 @@ async fn sleeping_devices_get_encrypted_push() {
     // Again right away: not pushed twice.
     release(&mut sam.ws).await;
     sam.talk_start(&room, b"").await;
+    tokio::time::timeout(WAIT, progress.wait_for(|p| p.room_wakes == 3))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
-        tokio::time::timeout(Duration::from_millis(500), pushed.recv())
-            .await
-            .is_err()
+        matches!(
+            pushed.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "the same phone was woken twice"
     );
 
     // A note in the inbox wakes the account's subscribed device.
@@ -5208,7 +5222,7 @@ async fn messages_are_stored_numbered_and_removed() {
     .await;
     assert!(matches!(
         wait_room(&mut sam.ws, |e| !matches!(e, RoomEvent::Joined { .. })).await,
-        RoomEvent::Error { .. }
+        RoomEvent::Error { message, .. } if message == "Only the sender or channel staff can delete that message."
     ));
     send_room(
         &mut kim.ws,
@@ -7474,11 +7488,11 @@ async fn nobody_on_a_channels_staff_acts_on_someone_above_them() {
         owner.request(&kim_key.0, false),
     ] {
         assert!(matches!(
-            owner.submit(invalid).await,
-            ServerMessage::Room {
-                event: RoomEvent::Error { .. }
-            }
-        ));
+                    owner.submit(invalid).await,
+                    ServerMessage::Room {
+        event: RoomEvent::Error { request:Some(action), message, .. }
+        } if action == "close_channel" && message == "Only a current sole Owner can delete this channel. Review it again."
+                ));
     }
     let request = owner.request(&kim_key.0, true);
     let answer = owner.submit(request.clone()).await;
@@ -12922,10 +12936,11 @@ async fn a_listener_is_refused_the_floor_and_messages() {
         )
     };
     let forger = ChannelAdmin::generate();
+    let submission = hermod_proto::binding::Id::fresh();
     send_room(
         &mut ana.ws,
         RoomRequest::SetPolicy {
-            edit: hermod_proto::binding::Id::fresh(),
+            edit: submission,
             room: room.clone(),
             policy: forger.sign_policy(&rules(1, &["kim@example.org", "sam@example.org"])),
         },
@@ -12937,7 +12952,7 @@ async fn a_listener_is_refused_the_floor_and_messages() {
             RoomEvent::TalkEnded { .. } | RoomEvent::Message { .. } | RoomEvent::TalkStarted { .. }
         ))
         .await,
-        RoomEvent::Error { .. }
+        RoomEvent::Error { request: Some(request), room: Some(id), edit: Some(got), message, .. } if id == room && request == "set_policy" && got == submission && message == "Those rules are not signed by one of the channel's Admins or Owners, or they keep out someone with a higher role than the signer."
     ));
     // An address in place of its mark and a mark of the wrong length
     // are refused.

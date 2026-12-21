@@ -472,6 +472,9 @@ pub(crate) async fn talk_in(
         hub.as_deref(),
     )
     .await;
+    // Every selected target has answered or failed before a fixture can
+    // inspect its queue, including when there were no eligible targets.
+    state.db.record_progress(|p| p.room_wakes += 1);
 }
 
 /// Tells an account offline on every device that its inbox has something.

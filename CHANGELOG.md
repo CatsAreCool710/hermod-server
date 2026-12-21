@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Check the specific refusal, the device that received a push and the completion of each wake decision in the local server suite.
+
 - Use private channel in app replies, account limits, staff pages and operator commands. Keep stored audit identifiers unchanged.
 
 - Configure email delivery, sign-up verification and password reset through setup or an answers file. Setup can send a test message on request. Startup and `config check` require a service-owned SMTP password file with mode 0600 on Unix.

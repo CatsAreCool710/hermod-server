@@ -392,6 +392,11 @@ pub(crate) async fn accept(
         if !federation.allows(&origin) {
             break "this server no longer talks to it";
         }
+        #[cfg(test)]
+        federation.db.record_progress(|p| {
+            p.voice_frames += 1;
+            p.voice_drops += u64::from(!within);
+        });
     };
     tracing::info!(peer = %origin, why, "another server's voice link closed");
     {

@@ -391,6 +391,8 @@ impl Federation {
     /// seconds that is.
     pub(super) fn bar(&self, origin: &str) -> u64 {
         self.host.barred.note(origin.to_string());
+        #[cfg(test)]
+        self.db.record_progress(|p| p.barred_links += 1);
         LINK_BARRED_SECONDS
     }
 
@@ -1224,6 +1226,7 @@ async fn serve(
         let mut links = federation.host.links.lock();
         if links.get(&origin).is_some_and(|l| l.id == id) {
             links.remove(&origin);
+            federation.db.record_progress(|p| p.links_closed += 1);
         }
     }
     if !writer_done {

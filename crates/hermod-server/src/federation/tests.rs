@@ -3347,9 +3347,15 @@ async fn a_wake_is_taken_only_from_the_server_that_hosts_the_room() {
                 .unwrap()
         }
     };
+    let mut progress = net.db.test_progress();
     let quiet = |pushed: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>| {
-        let got = pushed.try_recv();
-        assert!(got.is_err(), "a device was woken");
+        assert!(
+            matches!(
+                pushed.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "a device was woken"
+        );
     };
 
     // For a room another server hosts, one nobody here opened, and
@@ -3358,7 +3364,13 @@ async fn a_wake_is_taken_only_from_the_server_that_hosts_the_room() {
     for room in [elsewhere.as_str(), never.as_str(), "../../etc/passwd", ""] {
         assert_eq!(wake(room).await, serde_json::json!({}));
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        progress.wait_for(|p| p.room_wakes == 4),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     quiet(&mut pushed);
 
     // For its own room the device is woken, and told the room and
@@ -3381,7 +3393,13 @@ async fn a_wake_is_taken_only_from_the_server_that_hosts_the_room() {
     for _ in 0..5 {
         assert_eq!(wake(&theirs).await, serde_json::json!({}));
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        progress.wait_for(|p| p.room_wakes == 10),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     quiet(&mut pushed);
 }
 
@@ -3390,7 +3408,7 @@ async fn a_server_that_keeps_sending_past_its_limits_loses_its_link() {
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
     // One kilobyte a second, ten seconds' worth at once.
-    let (_org, net) = two(|_, section| {
+    let (org, net) = two(|_, section| {
         section.limits.new_peer_percent = 100;
         section.limits.link_kilobytes_per_second = 1;
     })
@@ -3416,7 +3434,15 @@ async fn a_server_that_keeps_sending_past_its_limits_loses_its_link() {
         let framed = hermod_proto::federation::link_audio_up(1, &[0u8; 4000]);
         voice.out.send(Bytes::from(framed)).await.unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut progress = org.db.test_progress();
+    let handled = *tokio::time::timeout(
+        Duration::from_secs(5),
+        progress.wait_for(|p| p.voice_frames == 3),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(handled.voice_drops > 0);
     // Requests use up what is left (each of these is refused for
     // itself, which still counts), and then they are refused for the
     // limit and their device is told.
@@ -4856,7 +4882,7 @@ async fn a_server_that_floods_the_voice_link_loses_both_its_links() {
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
     // One kilobyte a second, ten seconds' worth at once.
-    let (_org, net) = two(|_, section| {
+    let (org, net) = two(|_, section| {
         section.limits.new_peer_percent = 100;
         section.limits.link_kilobytes_per_second = 1;
     })
@@ -4874,15 +4900,25 @@ async fn a_server_that_floods_the_voice_link_loses_both_its_links() {
     )
     .await;
     let voice = voice_link(&net, ORG).await;
+    // The link dials from net to org. Only the running host knows which
+    // frames it processed and whether it barred the peer.
+    let mut progress = org.db.test_progress();
     // A few frames over the limit are dropped, and nothing else
     // happens: a burst is not abuse.
     for _ in 0..40 {
         let framed = hermod_proto::federation::link_audio_up(1, &[0u8; 500]);
         voice.conn.send_datagram(framed.into()).unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let handled = *tokio::time::timeout(
+        Duration::from_secs(5),
+        progress.wait_for(|p| p.voice_frames == 40),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(voice.conn.close_reason().is_none());
-    assert!(net.federation().await.barred(ORG).is_none());
+    assert!(handled.voice_drops > 0);
+    assert_eq!(handled.barred_links, 0);
     // It keeps at it, in small batches so that none is lost on the
     // way, and the voice link is closed with the reason.
     'flood: for _ in 0..(super::host::LINK_STRIKES + 100) / 20 {

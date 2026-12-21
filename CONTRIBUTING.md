@@ -88,6 +88,12 @@ three places:
 
 `git push --no-verify` skips the hook, for emergencies only: CI still runs.
 
+For a test that expects no push, subscribe to `db.test_progress()` on
+the in-memory server before the first turn. Wait for the wake decision
+to finish, including delivery to the local fixture, then inspect its
+queue. A disconnected queue fails the check. These counters contain no
+message or device data and are disabled for disk databases.
+
 ## Measuring voice delay
 
 Run the existing three-server loopback measurement alone in release

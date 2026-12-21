@@ -1371,7 +1371,8 @@ async fn two_people_on_two_servers_share_a_room() {
         token: Some(b"sam token".to_vec()),
     })
     .await;
-    assert!(matches!(sam.event().await, RoomEvent::Error { .. }));
+    assert!(matches!(sam.event().await, RoomEvent::Error { message, .. }
+        if message == "Only the sender or channel staff can delete that message."));
     sam.ask(RoomRequest::Remove {
         room: room.clone(),
         seq: 2,
@@ -1600,7 +1601,18 @@ async fn a_device_is_told_when_the_hub_goes_and_comes_back() {
         .await;
     // Nothing can be sent there meanwhile.
     sam.say(&key, 2, b"lost", b"t").await;
-    assert!(matches!(sam.event().await, RoomEvent::Error { .. }));
+    let RoomEvent::Error {
+        message,
+        request,
+        room: refused,
+        ..
+    } = sam.event().await
+    else {
+        panic!("expected a refusal while disconnected")
+    };
+    assert_eq!(message, "Open the conversation first.");
+    assert_eq!(request.as_deref(), Some("message"));
+    assert_eq!(refused, Some(room.clone()));
     // What Kim says meanwhile is refused by Sam's server, and held.
     kim.say(&key, 2, b"while away", b"t").await;
     kim.hears().await;
@@ -2158,7 +2170,7 @@ async fn a_voice_message_waits_for_a_server_with_nobody_connected() {
     ));
 }
 
-type Pushed = tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>;
+type Pushed = tokio::sync::mpsc::UnboundedReceiver<(String, Vec<u8>)>;
 
 /// A push service on a local port: gives the endpoint of one
 /// subscription there and what is posted to it.
@@ -2166,13 +2178,16 @@ async fn push_service() -> (String, Pushed) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let app = axum::Router::new().route(
         "/up/{id}",
-        axum::routing::post(move |body: axum::body::Bytes| {
-            let tx = tx.clone();
-            async move {
-                let _ = tx.send(body.to_vec());
-                axum::http::StatusCode::CREATED
-            }
-        }),
+        axum::routing::post(
+            move |axum::extract::Path(device): axum::extract::Path<String>,
+                  body: axum::body::Bytes| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send((device, body.to_vec()));
+                    axum::http::StatusCode::CREATED
+                }
+            },
+        ),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/up/sam", listener.local_addr().unwrap());
@@ -2198,6 +2213,17 @@ async fn talk_on_another_server_wakes_a_sleeping_device() {
     // Sam's phone opens the room on Kim's server and sets a watch with
     // its own server. The hub never sees the subscription.
     let (endpoint, mut pushed) = push_service().await;
+    let mut progress = net.db.test_progress();
+    let mut host = org.db.test_progress();
+    let quiet = |pushed: &mut Pushed| {
+        assert!(
+            matches!(
+                pushed.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "unexpected push"
+        );
+    };
     let secret = p256::SecretKey::from_slice(&[7u8; 32]).unwrap();
     let p256dh = URL_SAFE_NO_PAD.encode(secret.public_key().to_sec1_point(false).as_bytes());
     let auth = [9u8; 16];
@@ -2237,12 +2263,11 @@ async fn talk_on_another_server_wakes_a_sleeping_device() {
     phone.started().await;
     kim.release().await;
     phone.ended().await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(500), pushed.recv())
-            .await
-            .is_err(),
-        "a push arrived"
-    );
+    tokio::time::timeout(WAIT, progress.wait_for(|p| p.room_wakes == 1))
+        .await
+        .unwrap()
+        .unwrap();
+    quiet(&mut pushed);
 
     // Another device on Sam's server, with a watch of its own, keeps
     // the link up; the phone goes to sleep. Talk wakes the phone,
@@ -2257,27 +2282,24 @@ async fn talk_on_another_server_wakes_a_sleeping_device() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert_eq!(watches().await, 2);
     drop(phone);
     kim.find(|e| matches!(e, RoomEvent::Left { .. }).then_some(()))
         .await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
     kim.talk(&key, b"note", b"token").await;
     kim.release().await;
-    let body = tokio::time::timeout(WAIT, pushed.recv())
+    tokio::time::timeout(WAIT, progress.wait_for(|p| p.room_wakes == 2))
         .await
-        .expect("no push arrived")
+        .unwrap()
         .unwrap();
+    let (device, body) = pushed.try_recv().expect("no push arrived");
+    assert_eq!(device, "sam");
     let plain = web_push_native::decrypt(body, &secret, &auth).unwrap();
     assert_eq!(
         serde_json::from_slice::<PushEvent>(&plain).unwrap(),
         PushEvent::Talk { room: room.clone() }
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(500), pushed.recv())
-            .await
-            .is_err(),
-        "a device that listens was woken"
-    );
+    quiet(&mut pushed);
 
     // Nobody of Sam's server is connected: there is no link, and the
     // hub says so with a request instead. The phone was woken a moment
@@ -2285,24 +2307,25 @@ async fn talk_on_another_server_wakes_a_sleeping_device() {
     drop(ana);
     kim.find(|e| matches!(e, RoomEvent::Left { .. }).then_some(()))
         .await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // The room is now reached by request only, after the idle link closes.
+    tokio::time::timeout(WAIT, host.wait_for(|p| p.links_closed == 1))
+        .await
+        .unwrap()
+        .unwrap();
     kim.talk(&key, b"note", b"token").await;
     kim.release().await;
-    let body = tokio::time::timeout(WAIT, pushed.recv())
+    tokio::time::timeout(WAIT, progress.wait_for(|p| p.room_wakes == 3))
         .await
-        .expect("no push arrived")
+        .unwrap()
         .unwrap();
+    let (device, body) = pushed.try_recv().expect("no push arrived");
+    assert_eq!(device, "ana");
     let plain = web_push_native::decrypt(body, &secret, &auth).unwrap();
     assert_eq!(
         serde_json::from_slice::<PushEvent>(&plain).unwrap(),
         PushEvent::Talk { room: room.clone() }
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(500), pushed.recv())
-            .await
-            .is_err(),
-        "a device was woken twice in a minute"
-    );
+    quiet(&mut pushed);
 }
 
 /// A push service on a local port, as [`push_service`], that says
@@ -2391,6 +2414,7 @@ async fn a_hub_that_floods_wakes_wakes_each_device_once() {
 
     // Kim's server asks for wakes about both rooms, over and over,
     // past the once a minute a hub keeps to.
+    let mut progress = net.db.test_progress();
     let hub = Federation::open(&org.db, &org.config).await.unwrap();
     for _ in 0..10 {
         for key in [&one, &two] {
@@ -2400,10 +2424,15 @@ async fn a_hub_that_floods_wakes_wakes_each_device_once() {
     }
     // The phone is woken once, not once for each room; Ana's device is
     // woken too.
+    tokio::time::timeout(WAIT, progress.wait_for(|p| p.room_wakes == 20))
+        .await
+        .unwrap()
+        .unwrap();
     let mut woken = Vec::new();
-    while let Ok(Some(device)) = tokio::time::timeout(Duration::from_secs(1), pushed.recv()).await {
+    while let Ok(device) = pushed.try_recv() {
         woken.push(device);
     }
+    assert!(!pushed.is_closed());
     woken.sort();
     assert_eq!(woken, ["ana", "phone"]);
 }
