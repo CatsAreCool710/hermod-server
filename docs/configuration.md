@@ -927,4 +927,4 @@ Use `starttls` for required STARTTLS or `tls` for implicit TLS, normally on port
 
 **Send again** gives the same reply for every name and address. Only a matching pending sign-up can receive a fresh code.
 
-An Owner can override the account limit, reset setting and shared wait in server settings. The database takes precedence over the file. A wait of 0 applies a request immediately. The maximum is 604800 seconds (7 days). The same wait applies to deletion from the web even when password reset is off.
+An Owner can override the account limit, reset setting and shared wait in server settings. The database takes precedence over the file. Suspending a member cancels their pending email resets. Starting with mail or password reset disabled cancels outstanding resets, even if you enable it again later. A wait of 0 applies a request immediately. The maximum is 604800 seconds (7 days). The same wait applies to deletion from the web even when password reset is off.

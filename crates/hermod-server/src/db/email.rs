@@ -131,6 +131,32 @@ impl Registration {
 }
 
 impl Db {
+    /// Also cover a change of the on-disk policy while stopped and
+    /// suspensions recorded before the cancellation trigger existed.
+    pub(crate) async fn reconcile_resets(&self, settings: &Settings) -> anyhow::Result<()> {
+        let mut tx = self.begin_write().await?;
+        let enabled = policy(&mut tx, settings).await?.password_reset;
+        sqlx::query(
+            "DELETE FROM email_resets WHERE NOT ? OR NOT EXISTS
+            (SELECT 1 FROM users WHERE id=account AND auth_generation=generation
+            AND NOT disabled AND NOT pending AND suspended_until<=?)",
+        )
+        .bind(enabled)
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM email_challenges WHERE purpose='reset' AND (NOT ? OR
+            account IN (SELECT id FROM users WHERE disabled OR pending OR suspended_until>?))",
+        )
+        .bind(enabled)
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn email_policy(&self, settings: &Settings) -> anyhow::Result<Policy> {
         policy(&mut *self.pool.acquire().await?, settings).await
     }
@@ -1084,6 +1110,50 @@ mod tests {
             panic!()
         };
         Ok((ticket, second))
+    }
+
+    #[tokio::test]
+    async fn suspension_or_turning_mail_off_cancels_resets_before_they_can_resume()
+    -> anyhow::Result<()> {
+        for reason in ["suspend", "mail", "reset"] {
+            let (s, _) = setup().await?;
+            let db = &s.db;
+            let user = db.create_user("Kim", &super::super::new_secret()).await?.id;
+            sqlx::query(
+                "INSERT INTO email_resets(account,operation,generation,record,due)
+                SELECT id,'scheduled',auth_generation,x'00',0 FROM users WHERE id=?",
+            )
+            .bind(user)
+            .execute(&db.pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO email_challenges(account,operation,purpose,mailbox,expires)
+                VALUES (?,'pending','reset',x'00',?)",
+            )
+            .bind(user)
+            .bind(now() + 100)
+            .execute(&db.pool)
+            .await?;
+            if reason == "suspend" {
+                for until in [now() + 120, 0] {
+                    sqlx::query("UPDATE users SET suspended_until=? WHERE id=?")
+                        .bind(until)
+                        .bind(user)
+                        .execute(&db.pool)
+                        .await?;
+                }
+            } else {
+                let mut config = (*s.config).clone();
+                if reason == "mail" {
+                    config.email.enabled = false;
+                } else {
+                    config.email.password_reset = false;
+                }
+                AppState::open(config.into(), db.clone(), false).await?;
+            }
+            assert!(db.email_status(user).await?.pending.is_empty(), "{reason}");
+        }
+        Ok(())
     }
 
     #[tokio::test]

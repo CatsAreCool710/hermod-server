@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Cancel pending email resets on suspension and reconcile them with the effective policy at startup.
+
 - Keep the test email recipient off the command line and give the same public reply to every sign-up resend request.
 
 - Recuse a public channel's staff even for reports from the directory. Hide report activity from ineligible reviewers and remove a deleted reporter's address from the attached speaker fields.

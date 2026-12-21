@@ -443,8 +443,10 @@ impl AppState {
             None
         };
         let key_log = Arc::new(keylog::KeyLog::open(&db, &config).await?);
+        let mail = email::Mailer::open(&config.email)?;
+        db.reconcile_resets(&config.email).await?;
         Ok(AppState {
-            mail: email::Mailer::open(&config.email)?,
+            mail,
             federation,
             key_log,
             settings: Arc::new(parking_lot::RwLock::new(settings)),
