@@ -14,6 +14,12 @@ use sqlx::{Row, SqliteConnection};
 // Include manifests so many tiny recovery pages cannot evade the limit.
 const STAGING_BYTES: i64 = 128 * 1024 * 1024;
 const STAGING_SLOTS: i64 = 1024;
+const ACCOUNT_SLOTS: i64 = 16;
+const ACCOUNT_BYTES: i64 = 16 * 1024 * 1024;
+
+fn room_for_part(total: i64, owned: i64, added: i64) -> bool {
+    added <= STAGING_BYTES - total && added <= ACCOUNT_BYTES - owned
+}
 
 fn object_name(manifest: &Manifest) -> anyhow::Result<String> {
     let mut name = serde_json::to_string(&manifest.object)?;
@@ -42,6 +48,7 @@ fn permitted(m: &Manifest) -> bool {
 struct Scope<'a> {
     room: &'a str,
     actor: Digest,
+    account: Digest,
     bound: Vec<u8>,
     session: Id,
 }
@@ -51,6 +58,7 @@ impl<'a> Scope<'a> {
         let device = &b.membership.cert;
         Ok(Self {
             room: &b.challenge.room,
+            account: Digest::of("upload account", &[&b.challenge.account.incarnation.0]),
             actor: Digest::of(
                 "upload owner",
                 &[&b.challenge.account.incarnation.0, device.device.as_bytes()],
@@ -84,6 +92,16 @@ impl<'a> Scope<'a> {
             .bind(self.actor.0.as_slice())
             .fetch_optional(&mut *conn)
             .await?;
+        if row
+            .as_ref()
+            .is_none_or(|r| r.get::<i64, _>("expires") > now)
+            && crate::clock::may_delete_by_time()
+        {
+            sqlx::query("DELETE FROM group_uploads WHERE expires<=?")
+                .bind(now)
+                .execute(&mut *conn)
+                .await?;
+        }
         let start = if let Some(row) = row {
             let expires: i64 = row.try_get("expires")?;
             if expires <= now {
@@ -93,23 +111,34 @@ impl<'a> Scope<'a> {
             if row.try_get::<&[u8], _>("scope")? != self.bound {
                 return Ok(Err(Reason::Conflict));
             }
+            sqlx::query(
+                "UPDATE group_uploads SET account=? WHERE room=? AND actor=? AND account IS NULL",
+            )
+            .bind(self.account.0.as_slice())
+            .bind(self.room)
+            .bind(self.actor.0.as_slice())
+            .execute(&mut *conn)
+            .await?;
             expires - STAGING_SECONDS
         } else {
-            if sqlx::query_scalar::<_, i64>("SELECT count(*) FROM group_uploads")
-                .fetch_one(&mut *conn)
-                .await?
-                >= STAGING_SLOTS
-            {
+            let (total, owned): (i64, i64) = sqlx::query_as(
+                "SELECT count(*),count(*) FILTER(WHERE account=?) FROM group_uploads",
+            )
+            .bind(self.account.0.as_slice())
+            .fetch_one(&mut *conn)
+            .await?;
+            if total >= STAGING_SLOTS || owned >= ACCOUNT_SLOTS {
                 return Ok(Err(Reason::Unavailable));
             }
             sqlx::query(
-                "INSERT INTO group_uploads(room,actor,attempt,scope,expires) VALUES(?,?,?,?,?)",
+                "INSERT INTO group_uploads(room,actor,attempt,scope,expires,account) VALUES(?,?,?,?,?,?)",
             )
             .bind(self.room)
             .bind(self.actor.0.as_slice())
             .bind(attempt.as_slice())
             .bind(&self.bound)
             .bind(now + STAGING_SECONDS)
+            .bind(self.account.0.as_slice())
             .execute(&mut *conn)
             .await?;
             now
@@ -139,10 +168,16 @@ impl<'a> Scope<'a> {
             return Ok(Err(Reason::Invalid));
         }
         if !duplicate {
-            let used:i64=sqlx::query_scalar("SELECT coalesce(sum(length(bytes)+length(manifest)+length(object)),0) FROM group_parts")
-                .fetch_one(&mut *conn).await?;
-            if used + i64::try_from(part.bytes.len() + manifest.len() + name.len())? > STAGING_BYTES
-            {
+            let (total, owned): (i64, i64) = sqlx::query_as(
+                "SELECT coalesce(sum(size),0),coalesce(sum(size) FILTER(WHERE account=?),0)
+                FROM (SELECT account,length(bytes)+length(manifest)+length(object) AS size
+                      FROM group_parts JOIN group_uploads USING(room,actor))",
+            )
+            .bind(self.account.0.as_slice())
+            .fetch_one(&mut *conn)
+            .await?;
+            let added = i64::try_from(part.bytes.len() + manifest.len() + name.len())?;
+            if !room_for_part(total, owned, added) {
                 self.discard(conn).await?;
                 return Ok(Err(Reason::Unavailable));
             }
@@ -274,6 +309,22 @@ mod tests {
     use hermod_proto::{TREE_PART, binding::Group};
     use sqlx::SqliteConnection;
 
+    #[test]
+    fn staging_counts_the_whole_part_against_both_byte_limits() {
+        let bytes = TREE_PART as i64;
+        assert!(room_for_part(
+            STAGING_BYTES - bytes,
+            ACCOUNT_BYTES - bytes,
+            bytes
+        ));
+        assert!(!room_for_part(STAGING_BYTES - bytes + 1, 0, bytes));
+        assert!(!room_for_part(
+            ACCOUNT_BYTES,
+            ACCOUNT_BYTES - bytes + 1,
+            bytes
+        ));
+    }
+
     async fn count(c: &mut SqliteConnection) -> anyhow::Result<i64> {
         Ok(sqlx::query_scalar("SELECT COUNT(*) FROM group_parts")
             .fetch_one(c)
@@ -288,6 +339,7 @@ mod tests {
         let scope = Scope {
             room: &room,
             actor: Digest::of("device", &[b"test"]),
+            account: Digest::of("account", &[b"Kim"]),
             bound: vec![1],
             session: Id::fresh(),
         };
@@ -317,6 +369,35 @@ mod tests {
             bytes: vec![7; TREE_PART],
         };
         assert!(permitted(&first.manifest));
+        // A second device on the same account cannot take another
+        // share. Use tiny last fragments, one open attempt per device.
+        for device in 0u8..16 {
+            let sibling = Scope {
+                actor: Digest::of("other device", &[&[device]]),
+                bound: vec![1],
+                ..scope
+            };
+            assert_eq!(
+                sibling
+                    .store(&mut tx, last.clone(), -STAGING_SECONDS)
+                    .await?,
+                Ok(())
+            );
+        }
+        assert_eq!(
+            scope.store(&mut tx, last.clone(), -1).await?,
+            Err(Reason::Unavailable)
+        );
+        let sam = Scope {
+            account: Digest::of("account", &[b"Sam"]),
+            actor: Digest::of("device", &[b"Sam"]),
+            bound: vec![1],
+            ..scope
+        };
+        assert_eq!(sam.store(&mut tx, last.clone(), -1).await?, Ok(()));
+        sam.discard(&mut tx).await?;
+        // Reclaim expired attempts during admission, before the hourly sweep.
+
         assert_eq!(scope.store(&mut tx, last.clone(), 0).await?, Ok(()));
         assert_eq!(scope.store(&mut tx, last.clone(), 10).await?, Ok(()));
         assert_eq!(count(&mut tx).await?, 1);

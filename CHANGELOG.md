@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Bound pending group uploads across an account's devices and rooms, and reclaim expired parts during admission.
+
 - Cancel pending email resets on suspension and reconcile them with the effective policy at startup.
 
 - Keep the test email recipient off the command line and give the same public reply to every sign-up resend request.

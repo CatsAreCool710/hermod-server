@@ -605,6 +605,13 @@ user. If QUIC cannot start, because the port is taken or the files cannot
 be read, the server logs "QUIC is off, clients will use the WebSocket"
 with the reason, and runs with the WebSocket alone.
 
+## Group upload limits
+
+Each account can stage up to 16 attempts and 16 MiB across all devices
+and rooms, including manifests. The server pool holds 1,024 attempts
+and 128 MiB. An attempt expires ten minutes after its first part.
+New uploads reclaim expired space without waiting for the hourly sweep.
+
 ## `[limits]`
 
 What depends on the server's size. Hermod hasn't been tested with many
