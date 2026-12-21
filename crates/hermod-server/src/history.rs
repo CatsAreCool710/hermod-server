@@ -350,25 +350,39 @@ async fn stored_retention(state: &AppState, room: &str) -> anyhow::Result<Retent
     retention(state, room, channel.as_ref()).await
 }
 
-async fn sweep(state: &AppState) -> anyhow::Result<()> {
+pub(crate) async fn sweep(state: &AppState) -> anyhow::Result<()> {
     let now = now();
     if !crate::clock::may_delete_by_time() {
         // Held under its caps meanwhile, which go by count, not time.
         state.db.cap_voice(state.config.voice_total).await?;
         return Ok(());
     }
-    for room in state.db.rooms_with_items().await? {
-        let keep = stored_retention(state, &room).await?;
-        state.db.prune_room(&room, keep, now).await?;
+    let mut results = crate::db::Sweep::default();
+    match state.db.rooms_with_items().await {
+        Ok(rooms) => {
+            for room in rooms {
+                results.record(
+                    async {
+                        let keep = stored_retention(state, &room).await?;
+                        state.db.prune_room(&room, keep, now).await
+                    }
+                    .await,
+                );
+            }
+        }
+        Err(e) => results.record(Err::<(), _>(e)),
     }
-    state.db.cap_voice(state.config.voice_total).await?;
-    state.db.cap_text(state.config.text_total).await?;
-    state.db.sweep_announcements(now).await?;
-    state
-        .db
-        .sweep_reports(state.config.reports.times(), now)
-        .await?;
-    state.db.vacuum_freed().await
+    results.record(state.db.cap_voice(state.config.voice_total).await);
+    results.record(state.db.cap_text(state.config.text_total).await);
+    results.record(state.db.sweep_announcements(now).await);
+    results.record(
+        state
+            .db
+            .sweep_reports(state.config.reports.times(), now)
+            .await,
+    );
+    results.record(state.db.vacuum_freed().await);
+    results.finish()
 }
 
 /// Sends a message to every logged-in connection. Returns the accounts

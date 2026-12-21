@@ -1951,3 +1951,9 @@ conversation. A change has ten minutes from the first accepted part.
 The server limits unfinished uploads to 1,024 attempts and 128 MiB of
 parts and manifests in total. Exhaustion delays the change. It never
 releases a pending removal or authorizes a new epoch.
+
+## Maintenance errors
+
+A failed room cleanup leaves other rooms, storage caps and database
+maintenance on schedule. The server reports the first error after each
+pass. Failed work is tried again on the next pass.

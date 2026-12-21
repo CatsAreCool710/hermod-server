@@ -581,6 +581,23 @@ pub struct Db {
     #[cfg(test)]
     writers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
+/// Independent maintenance tasks still run after one fails. Return
+/// the first error after the pass so the caller can report the failure.
+#[derive(Default)]
+pub(crate) struct Sweep(Option<anyhow::Error>);
+impl Sweep {
+    pub(crate) fn record<T, E: Into<anyhow::Error>>(&mut self, result: Result<T, E>) {
+        if let Err(e) = result
+            && self.0.is_none()
+        {
+            self.0 = Some(e.into());
+        }
+    }
+    pub(crate) fn finish(self) -> anyhow::Result<()> {
+        self.0.map_or(Ok(()), Err)
+    }
+}
+
 impl Db {
     fn from_pool(pool: SqlitePool) -> Self {
         Self {
@@ -3296,10 +3313,13 @@ impl Db {
     /// no device token keeps, unread inbox items after a month, and push
     /// watches not set again for [`WATCH_DAYS`].
     pub async fn sweep(&self) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM room_watches WHERE refreshed_at < unixepoch() - ? * 86400")
-            .bind(WATCH_DAYS)
-            .execute(&self.pool)
-            .await?;
+        let mut results = Sweep::default();
+        results.record(
+            sqlx::query("DELETE FROM room_watches WHERE refreshed_at < unixepoch() - ? * 86400")
+                .bind(WATCH_DAYS)
+                .execute(&self.pool)
+                .await,
+        );
         for sql in [
             "DELETE FROM remote_device_lists AS d WHERE checked_at<unixepoch()-86400
              AND NOT EXISTS(SELECT 1 FROM group_admissions g WHERE g.address=d.address AND g.lifetime=d.lifetime)
@@ -3342,38 +3362,48 @@ impl Db {
             "DELETE FROM oauth_clients WHERE created_at < unixepoch() - 30 * 86400
                AND id NOT IN (SELECT client_id FROM tokens WHERE client_id IS NOT NULL)",
         ] {
-            sqlx::query(sql).execute(&self.pool).await?;
+            results.record(sqlx::query(sql).execute(&self.pool).await);
         }
         let days = hermod_proto::MOVED_ROOM_DAYS as i64;
-        self.sweep_moved_rooms(crate::history::now() - days * 86400)
-            .await?;
+        results.record(
+            self.sweep_moved_rooms(crate::history::now() - days * 86400)
+                .await,
+        );
         if crate::clock::may_delete_by_time() {
-            self.sweep_group_evidence(crate::history::now()).await?;
-            sqlx::query("DELETE FROM signed_standing WHERE issued<? AND
+            results.record(self.sweep_group_evidence(crate::history::now()).await);
+            results.record(sqlx::query("DELETE FROM signed_standing WHERE issued<? AND
                 NOT EXISTS(SELECT 1 FROM account_freezes f WHERE f.event=signed_standing.event)
                 AND NOT EXISTS(SELECT 1 FROM identity_retirements r WHERE r.event=signed_standing.event
                     AND EXISTS(SELECT 1 FROM group_admissions g WHERE g.lifetime=r.lifetime))
                 AND NOT EXISTS(SELECT 1 FROM account_lifetimes a WHERE a.incarnation=signed_standing.lifetime AND a.standing_sequence=signed_standing.sequence)")
-                .bind(crate::history::now()-30*86400).execute(&self.pool).await?;
-            sqlx::query("DELETE FROM closed_lifetimes WHERE issued<? AND
+                .bind(crate::history::now()-30*86400).execute(&self.pool).await);
+            results.record(sqlx::query("DELETE FROM closed_lifetimes WHERE issued<? AND
                 NOT EXISTS(SELECT 1 FROM group_admissions g WHERE g.lifetime=closed_lifetimes.lifetime)")
-                .bind(crate::history::now()-30*86400).execute(&self.pool).await?;
-            sqlx::query("DELETE FROM account_places WHERE guest_until<=?")
+                .bind(crate::history::now()-30*86400).execute(&self.pool).await);
+            results.record(
+                sqlx::query("DELETE FROM account_places WHERE guest_until<=?")
+                    .bind(crate::history::now())
+                    .execute(&self.pool)
+                    .await,
+            );
+            results.record(
+                sqlx::query("DELETE FROM member_notices WHERE expires<=?")
+                    .bind(crate::history::now())
+                    .execute(&self.pool)
+                    .await,
+            );
+            results.record(
+                sqlx::query(
+                    "DELETE FROM channel_designations WHERE acceptance IS NULL AND expires<=?",
+                )
                 .bind(crate::history::now())
                 .execute(&self.pool)
-                .await?;
-            sqlx::query("DELETE FROM member_notices WHERE expires<=?")
-                .bind(crate::history::now())
-                .execute(&self.pool)
-                .await?;
-            sqlx::query("DELETE FROM channel_designations WHERE acceptance IS NULL AND expires<=?")
-                .bind(crate::history::now())
-                .execute(&self.pool)
-                .await?;
+                .await,
+            );
         }
-        self.sweep_tickets().await?;
-        self.sweep_join_requests().await?;
-        Ok(())
+        results.record(self.sweep_tickets().await);
+        results.record(self.sweep_join_requests().await);
+        results.finish()
     }
 
     /// Active accounts, without sign-ups still waiting for approval.
@@ -3596,6 +3626,50 @@ mod tests {
     /// A migration that has shipped is never edited: a server that ran it
     /// keeps its checksum and refuses to start on a changed one. A change
     /// to the schema goes in a new migration, added here.
+    #[tokio::test]
+    async fn one_failed_delete_does_not_skip_later_maintenance() -> anyhow::Result<()> {
+        let db = Db::open_in_memory().await?;
+        sqlx::query("INSERT INTO oauth_clients(client_id,name,redirect_uris,scopes,created_at) VALUES('fixture','test','','',0)").execute(&db.pool).await?;
+        sqlx::query("ALTER TABLE room_watches RENAME TO missing_watches")
+            .execute(&db.pool)
+            .await?;
+        assert!(db.sweep().await.is_err());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM oauth_clients")
+                .fetch_one(&db.pool)
+                .await?,
+            0
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_failed_room_does_not_skip_another_or_expired_announcements() -> anyhow::Result<()>
+    {
+        let db = Db::open_in_memory().await?;
+        let state =
+            crate::AppState::open(crate::Config::default().into(), db.clone(), false).await?;
+        for room in ["a", "b"] {
+            sqlx::query(
+                "INSERT INTO room_items(room,seq,at,kind,data,size) VALUES(?,1,1,0,x'00',1)",
+            )
+            .bind(room)
+            .execute(&db.pool)
+            .await?;
+        }
+        db.add_announcement(1, "old", 2).await?;
+        sqlx::query(
+            "CREATE TRIGGER fail_one BEFORE DELETE ON room_items WHEN OLD.room='a'
+            BEGIN SELECT RAISE(ABORT,'unavailable'); END",
+        )
+        .execute(&db.pool)
+        .await?;
+        assert!(crate::history::sweep(&state).await.is_err());
+        assert_eq!(db.rooms_with_items().await?, ["a"]);
+        assert!(db.announcements_after(0, 1).await?.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn shipped_migrations_are_never_edited() {
         const SHIPPED: &[(i64, &str)] = &[
