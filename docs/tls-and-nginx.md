@@ -107,6 +107,24 @@ shows. `/ws` and `/.well-known/hermod` stay on the main address. If the
 web pages are off, the page locations can go; the server answers them
 with "not found" anyway.
 
+### Logo uploads
+
+The server accepts up to 256 KiB for a logo. Allow room for its form
+at this exact path, keeping the 16 KiB default for other forms.
+
+```nginx
+location = /admin/server/logo {
+    client_max_body_size 300k;
+    limit_req zone=hermod_pages burst=20 nodelay;
+    proxy_pass http://hermod;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
 ### The server-to-server address
 
 With [federation](operating.md#federation) on, other servers send

@@ -252,7 +252,7 @@ async fn brand_css(State(state): State<AppState>) -> Response {
     let checked = |c: &Option<String>| c.clone().filter(|c| hermod_proto::is_hex_color(c));
     if let Some(c) = checked(&settings.accent) {
         css.push_str(&format!(
-            ":root {{ --accent: {c}; --accent-hover: {c}; --focus: {c}; }}\n"
+            "@media (prefers-color-scheme: light) {{ :root {{ --accent: {c}; --accent-hover: {c}; --focus: {c}; }} }}\n"
         ));
     }
     if let Some(c) = checked(&settings.accent_dark) {

@@ -1802,6 +1802,23 @@ async fn owners_brand_the_pages_and_low_contrast_is_refused() {
     assert!(page.contains("the dark background"), "{page}");
     assert_eq!(site.db.setting("accent").await.unwrap(), None);
 
+    for light in ["", "#0f1216"] {
+        for dark in ["", "#8db4ff"] {
+            send(brand(light, dark)).await;
+            let (_, css) = site.get("/brand.css", None).await;
+            for (theme, color) in [("light", light), ("dark", dark)] {
+                let media = format!("@media (prefers-color-scheme: {theme})");
+                let rule = css.lines().find(|line| line.starts_with(&media));
+                assert_eq!(rule.is_some(), !color.is_empty(), "{css}");
+                if let Some(rule) = rule {
+                    for property in ["--accent", "--accent-hover", "--focus"] {
+                        assert!(rule.contains(&format!("{property}: {color};")), "{css}");
+                    }
+                }
+            }
+            assert!(!css.lines().any(|l| l.starts_with(":root")));
+        }
+    }
     let page = send(brand("rgb(29 78 216)", "#8db4ff")).await;
     assert!(page.contains("role=\"status\""), "{page}");
     let (_, home) = site.get("/", None).await;

@@ -124,9 +124,11 @@ description and accent colors, in the apps' **Server settings**.
   contrast with the light background, and needs at least 4.5 to 1 to be
   readable. Choose a darker color." One color cannot pass against both
   a light and a dark background, which is why there are two.
+  Each theme keeps its own default if you leave its color empty.
 - **Logo**: a PNG or WebP file of at most 256 KB and 512 by 512 pixels,
   set with `hermod-server brand logo FILE` or on the Branding page, and
-  taken away with `brand logo --remove`. It is re-encoded, so only its
+  taken away with `brand logo --remove`. Each replacement gets a new
+  cache address, even immediately after removal. It is re-encoded, so only its
   pixels are kept, served by the server itself, shown beside the name
   with the name as its text, and used as the pages' icon. SVG is
   refused, since it can carry scripts. The apps never show it.

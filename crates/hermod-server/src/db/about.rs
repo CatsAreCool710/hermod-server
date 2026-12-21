@@ -26,7 +26,9 @@ impl Db {
     /// when set twice in a second, so the pages ask for the new one.
     pub async fn set_brand_logo(&self, mime: &str, bytes: &[u8]) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO brand_logo (id, mime, bytes, changed) VALUES (1, ?1, ?2, unixepoch())
+            "INSERT INTO brand_logo (id, mime, bytes, changed) VALUES (1, ?1, ?2,
+                 max(unixepoch(), coalesce((SELECT CAST(value AS INTEGER) + 1
+                     FROM settings WHERE key='last_removed_logo'), 0)))
              ON CONFLICT(id) DO UPDATE SET mime = excluded.mime, bytes = excluded.bytes,
                  changed = max(excluded.changed, brand_logo.changed + 1)",
         )
@@ -39,11 +41,23 @@ impl Db {
 
     /// Takes the logo away. Whether there was one.
     pub async fn remove_brand_logo(&self) -> anyhow::Result<bool> {
-        Ok(sqlx::query("DELETE FROM brand_logo WHERE id = 1")
-            .execute(&self.pool)
+        let mut tx = self.begin_write().await?;
+        // Keep only the high-water mark. Neither the bytes nor the
+        // presence of a logo should survive removal.
+        sqlx::query(
+            "INSERT INTO settings(key,value)
+            SELECT 'last_removed_logo',CAST(changed AS TEXT) FROM brand_logo WHERE id=1
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        )
+        .execute(&mut *tx)
+        .await?;
+        let removed = sqlx::query("DELETE FROM brand_logo WHERE id = 1")
+            .execute(&mut *tx)
             .await?
             .rows_affected()
-            > 0)
+            > 0;
+        tx.commit().await?;
+        Ok(removed)
     }
 
     /// The server's accounts, sign-ups waiting for approval left out, and
@@ -78,5 +92,44 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn logo_revisions_survive_removal_even_if_the_clock_moves_back() -> anyhow::Result<()> {
+        let db = Db::open_in_memory().await?;
+        db.set_brand_logo("image/png", b"first").await?;
+        // Put the revision ahead of the clock. No wait or clock race.
+        sqlx::query("UPDATE brand_logo SET changed=4102444800")
+            .execute(&db.pool)
+            .await?;
+        db.set_brand_logo("image/png", b"second").await?;
+        assert_eq!(db.brand_logo_changed().await?, Some(4102444801));
+        assert!(db.remove_brand_logo().await?);
+        assert!(db.brand_logo().await?.is_none());
+        assert!(!db.remove_brand_logo().await?);
+        db.set_brand_logo("image/png", b"third").await?;
+        assert_eq!(db.brand_logo_changed().await?, Some(4102444802));
+        Ok(())
+    }
+
+    #[test]
+    fn nginx_allows_a_full_logo_and_form_overhead_only_at_the_upload_route() {
+        for text in [
+            include_str!("../../../../packaging/nginx.conf"),
+            include_str!("../../../../docs/tls-and-nginx.md"),
+        ] {
+            let (_, location) = text
+                .split_once("location = /admin/server/logo {")
+                .expect("exact logo route");
+            let block = location.split_once('}').unwrap().0;
+            assert!(block.contains("client_max_body_size 300k;"));
+            assert!(block.contains("limit_req zone=hermod_pages"));
+            assert!(block.contains("proxy_pass http://hermod;"));
+        }
     }
 }

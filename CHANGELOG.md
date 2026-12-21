@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Apply accent colors only in their own theme. Give replacement logos a new address after removal and let full-size logo forms through the sample nginx site.
+
 - Keep pruning other rooms and running independent maintenance after an error, then report the failure.
 
 - Share login limits across WebSocket and QUIC, read one frame at a time before login and apply the talk cooldown to every device on the account.
