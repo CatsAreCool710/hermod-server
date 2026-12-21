@@ -163,12 +163,17 @@ async fn self_made(
 }
 
 impl QuicConfig {
-    /// Check the optional transport without issuing a certificate or
-    /// starting the file watcher. The WebSocket remains available on error.
-    pub fn check(&self) -> anyhow::Result<()> {
+    /// Validate configured credentials without binding the running service's UDP port.
+    pub fn check_files(&self) -> anyhow::Result<()> {
         if let (Some(cert), Some(key)) = (&self.cert, &self.key) {
             load_files(cert, key, &rustls::crypto::aws_lc_rs::default_provider())?;
         }
+        Ok(())
+    }
+
+    /// Check a proposed setup, including whether the UDP port is available.
+    pub fn check(&self) -> anyhow::Result<()> {
+        self.check_files()?;
         bind_udp(self.bind).with_context(|| format!("binding UDP on {}", self.bind))?;
         Ok(())
     }

@@ -985,12 +985,42 @@ fn bad_config_is_reported() {
 /// A running test server owns its port. Reading the key must still
 /// work, but a second instance cannot start on that socket.
 fn check_running(config: &Path) -> String {
-    let out = run(config, &["config", "check"], None);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("listening on"));
-    let check = String::from_utf8(out.stdout).unwrap();
-    assert!(!check.contains("is valid."));
+    let check = ok(config, &["config", "check"], None);
+    assert_eq!(check.matches("is valid.").count(), 1);
+    assert!(fails(config, &["serve"]).contains("listening on"));
     check
+}
+
+#[test]
+fn config_check_accepts_a_live_services_ports_without_probing_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("hermod.toml");
+    let api = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let web = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let voice = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let text = format!(
+        "[server]\ndomain='example.org'\nbind='{}'\n[web]\nenabled=true\nbind='{}'\n[quic]\nenabled=true\nbind='{}'\n",
+        api.local_addr().unwrap(),
+        web.local_addr().unwrap(),
+        voice.local_addr().unwrap()
+    );
+    std::fs::write(&config, &text).unwrap();
+    let result = ok(&config, &["config", "check"], None);
+    assert_eq!(result.matches("is valid.").count(), 1);
+    assert!(!result.contains("QUIC is off"));
+    assert!(!dir.path().join("hermod.db").exists());
+
+    // A conflict within the config is invalid even when the service is up.
+    std::fs::write(
+        &config,
+        text.replace(
+            &web.local_addr().unwrap().to_string(),
+            &format!("0.0.0.0:{}", api.local_addr().unwrap().port()),
+        ),
+    )
+    .unwrap();
+    #[cfg(feature = "web")]
+    assert!(fails(&config, &["config", "check"]).contains("web.bind"));
 }
 
 #[test]
@@ -1030,20 +1060,21 @@ fn config_check_tests_the_startup_resources_without_creating_a_database() {
     write("[quic]\nenabled=true\ncert='missing.crt'\nkey='missing.key'");
     let verdict = ok(&config, &check, None);
     assert!(verdict.contains("QUIC is off") && verdict.matches("is valid.").count() == 1);
+    // Startup still refuses each occupied TCP listener before opening the database.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     write(&format!(
         "[web]\nenabled=true\nbind='{}'",
         listener.local_addr().unwrap()
     ));
     #[cfg(feature = "web")]
-    assert!(fails(&config, &check).contains("listening on"));
+    assert!(fails(&config, &["serve"]).contains("listening on"));
     let port = listener.local_addr().unwrap().port();
     std::fs::write(
         &config,
         format!("[server]\ndomain='example.org'\nbind='127.0.0.1:{port}'\n"),
     )
     .unwrap();
-    assert!(fails(&config, &check).contains("listening on"));
+    assert!(fails(&config, &["serve"]).contains("listening on"));
     assert!(!dir.path().join("hermod.db").exists());
 }
 

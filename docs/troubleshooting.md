@@ -1,8 +1,7 @@
 # Troubleshooting
 
-Start with the log. Run the config check as the service user when the
-server is stopped. A running instance has already claimed its ports,
-so the check will report that a second one cannot start.
+Start with the log. Run the config check as the service user, even while
+the server is running. Check the startup log for port binding failures.
 
 ```sh
 journalctl -u hermod -e

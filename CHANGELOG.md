@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Allow `config check` while the service is running. Validate listener addresses and QUIC files without binding ports. Setup and startup still check port availability.
+
 - Check the specific refusal, the device that received a push and the completion of each wake decision in the local server suite.
 
 - Use private channel in app replies, account limits, staff pages and operator commands. Keep stored audit identifiers unchanged.

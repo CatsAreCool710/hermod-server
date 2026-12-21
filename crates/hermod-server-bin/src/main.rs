@@ -255,7 +255,7 @@ enum ConfigCommand {
         #[arg(long)]
         federation: bool,
     },
-    /// Read the config file, report mistakes, and show the settings in use.
+    /// Validate settings and service files without claiming the running server's ports.
     Check {
         /// Setup checks its proposed configuration before publication.
         #[arg(long, hide = true)]
@@ -1044,21 +1044,33 @@ async fn config_command(cmd: ConfigCommand, path: &Path) -> anyhow::Result<()> {
             } else {
                 FileConfig::load(path)?
             };
-            check_config(c, path).await?;
+            check_config(c, path, proposed).await?;
         }
     }
     Ok(())
 }
 
-async fn check_config(c: FileConfig, path: &Path) -> anyhow::Result<()> {
+async fn check_config(c: FileConfig, path: &Path, proposed: bool) -> anyhow::Result<()> {
     let mut blockers = Vec::new();
-    if let Err(e) = preflight::prepare(&c).await {
+    // Only setup's unpublished proposal needs a trial bind. A running
+    // service must be able to check the configuration it is using.
+    let checked = if proposed {
+        preflight::prepare(&c).await.map(drop)
+    } else {
+        preflight::check(&c).await
+    };
+    if let Err(e) = checked {
         blockers.push(format!("{e:#}"));
     }
-    if let Some(transport) = c.runtime().quic
-        && let Err(e) = transport.check()
-    {
-        say!("Warning: QUIC is off, clients will use the WebSocket: {e:#}");
+    if let Some(transport) = c.runtime().quic {
+        let checked = if proposed {
+            transport.check()
+        } else {
+            transport.check_files()
+        };
+        if let Err(e) = checked {
+            say!("Warning: QUIC is off, clients will use the WebSocket: {e:#}");
+        }
     }
     say!("Domain: {}", c.server.domain);
     say!("Listening on: {}", c.server.bind);

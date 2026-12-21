@@ -80,14 +80,17 @@ line of a bad setting without printing its contents.
 The talk time limit and the highest voice quality shown are the config
 file's. An Owner may have set others from an app (below).
 
-Run `config check` as the service user with the service stopped.
-It tries the WebSocket and separate web listeners together, checks the
-log directory, the database and migration history, available space for a
-pending backup, the federation block file and private mail files. It
-does not create a database, migrate it, or send mail. A startup error
-gives a nonzero exit. If only QUIC is unavailable, the check warns
-that clients will use the WebSocket. Only `config init` needs no service
-account.
+Run `config check` as the service user before startup or while the service
+is running. It validates the configured addresses without binding TCP or
+UDP ports. Setup and startup still try the actual listeners. Check the
+startup log for conflicts with other programs.
+
+The check covers the log directory, the database and migration history,
+available space for a pending backup, the federation block file and
+private mail files. It neither creates nor migrates a database and sends
+no mail. A blocking error gives a nonzero exit. If the QUIC certificate
+or key cannot be used, the check warns that clients will use the WebSocket.
+Only `config init` needs no service account.
 
 ## What Owners change from the apps
 

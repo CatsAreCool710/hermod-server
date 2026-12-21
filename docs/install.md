@@ -381,8 +381,8 @@ sudo -u hermod hermod-server user list
 ```
 
 `HERMOD_ALLOW_ROOT=1` lifts this, for containers that have no other
-user. Run `config check` as the service user before starting the service
-so it tests the real permissions and can bind the ports. `config init`
+user. Run `config check` as the service user to test the real permissions.
+It works before startup and while the service is running. `config init`
 and `server status` may also be run as root.
 
 ## The service

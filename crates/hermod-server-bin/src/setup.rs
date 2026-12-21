@@ -844,7 +844,7 @@ async fn check_as_service(path: &Path, text: &str, _service: mail::Service) -> a
         anyhow::ensure!(status.success(), "Config check failed as the service user.");
         return Ok(());
     }
-    crate::check_config(FileConfig::at_path(text, path)?, path).await
+    crate::check_config(FileConfig::at_path(text, path)?, path, true).await
 }
 
 async fn send_test(

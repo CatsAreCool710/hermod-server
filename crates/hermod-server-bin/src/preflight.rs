@@ -1,4 +1,4 @@
-//! Use the same inputs, permissions and socket bindings as startup.
+//! Share file and address checks. Only startup and setup claim sockets.
 //! No database is created or migrated and no mail is sent.
 
 use std::path::Path;
@@ -74,7 +74,7 @@ async fn database(c: &FileConfig) -> anyhow::Result<()> {
     result
 }
 
-pub async fn prepare(c: &FileConfig) -> anyhow::Result<Prepared> {
+async fn resources(c: &FileConfig) -> Vec<String> {
     let mut errors = Vec::new();
     if let Err(e) = Mailer::check(&c.email) {
         errors.push(format!("email: {e:#}"));
@@ -96,6 +96,31 @@ pub async fn prepare(c: &FileConfig) -> anyhow::Result<Prepared> {
     if let Err(e) = database(c).await {
         errors.push(format!("database {}: {e:#}", c.database.path.display()));
     }
+    errors
+}
+
+/// The service may already own its ports. The config parser checks the
+/// socket addresses and rejects identical listeners. Catch overlapping
+/// wildcard binds here without attempting to open any sockets.
+pub async fn check(c: &FileConfig) -> anyhow::Result<()> {
+    let mut errors = resources(c).await;
+    let api = c.server.bind;
+    if cfg!(feature = "web")
+        && c.web.enabled()
+        && let Some(web) = c.web.bind
+        && web.port() != 0
+        && web.port() == api.port()
+        && web.is_ipv4() == api.is_ipv4()
+        && (web.ip().is_unspecified() || api.ip().is_unspecified())
+    {
+        errors.push(format!("web.bind {web} overlaps server.bind {api}"));
+    }
+    ensure!(errors.is_empty(), "{}", errors.join("\n"));
+    Ok(())
+}
+
+pub async fn prepare(c: &FileConfig) -> anyhow::Result<Prepared> {
+    let mut errors = resources(c).await;
     // Hold both listeners until all binds are checked. In particular a
     // wildcard address and a specific address can claim the same port.
     let listener = TcpListener::bind(c.server.bind).await;
