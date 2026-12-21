@@ -923,6 +923,8 @@ accounts_per_address = 1
 wait_seconds = 3600
 ```
 
-Use `starttls` for required STARTTLS or `tls` for implicit TLS, normally on port 465. Sending stops if certificate checks fail. Test delivery with **Send a test email** on `/admin` or `hermod-server email test ADDRESS`. Prefer the form if the shell records arguments. The server reports the delivery result without printing the raw SMTP reply.
+Use `starttls` for required STARTTLS or `tls` for implicit TLS, normally on port 465. Sending stops if certificate checks fail. Test delivery with **Send a test email** on `/admin` or `hermod-server email test`. Enter the recipient at the hidden prompt or supply one line on standard input. Keep the address out of command history. The server reports the delivery result without printing the raw SMTP reply.
+
+**Send again** gives the same reply for every name and address. Only a matching pending sign-up can receive a fresh code.
 
 An Owner can override the account limit, reset setting and shared wait in server settings. The database takes precedence over the file. A wait of 0 applies a request immediately. The maximum is 604800 seconds (7 days). The same wait applies to deletion from the web even when password reset is off.

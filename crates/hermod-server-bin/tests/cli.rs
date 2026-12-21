@@ -132,6 +132,23 @@ fn first_install_makes_an_owner() {
 }
 
 #[test]
+fn test_email_never_takes_or_prints_a_recipient_argument() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hermod.toml");
+    std::fs::write(&path, "[server]\ndomain='example.org'\n").unwrap();
+    let usage = ok(&path, &["email", "test", "--help"], None);
+    assert!(!usage.contains("<ADDRESS>"));
+    assert!(usage.contains("prompt"));
+    let marker = "ana@example.org";
+    for args in [&["email", "test", marker][..], &["email", "test"]] {
+        let out = run(&path, args, Some("ana@example.org\n"));
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(marker));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(marker));
+    }
+}
+
+#[test]
 fn admin_commands() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("hermod.toml");

@@ -180,8 +180,8 @@ enum InviteCommand {
 
 #[derive(Subcommand)]
 enum EmailCommand {
-    /// Send a code and show only the SMTP status.
-    Test { address: String },
+    /// Send a test message. Enter its address at the hidden prompt.
+    Test,
 }
 
 #[derive(Subcommand)]
@@ -456,9 +456,31 @@ enum Verification {
     Off,
 }
 
+fn read_recipient() -> anyhow::Result<SecretString> {
+    if std::io::stdin().is_terminal() {
+        return Ok(rpassword::prompt_password("Test email address: ")?.into());
+    }
+    let mut line = zeroize::Zeroizing::new(String::new());
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim().into())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
+    let args = Args::try_parse().unwrap_or_else(|err| {
+        // clap normally quotes obsolete positional arguments. Never
+        // echo a recipient supplied with the old command syntax.
+        if err.use_stderr()
+            && std::env::args_os()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|pair| pair[0] == "email" && pair[1] == "test")
+        {
+            eprintln!("Run email test without an address. Enter it at the prompt.");
+            std::process::exit(2);
+        }
+        err.exit()
+    });
     match args.command.unwrap_or(Command::Serve) {
         Command::Serve => run_server(&args.config).await,
         Command::Server(cmd) => {
@@ -504,12 +526,13 @@ async fn main() -> anyhow::Result<()> {
             let domain = FileConfig::load(&args.config)?.server.domain;
             channel_command(cmd, &open_db(&args.config).await?, &domain).await
         }
-        Command::Email(EmailCommand::Test { address }) => {
+        Command::Email(EmailCommand::Test) => {
             let settings = FileConfig::load(&args.config)?.email;
             let mail =
                 hermod_server::email::Mailer::open(&settings)?.context("Email sending is off.")?;
+            let address = read_recipient()?;
             let status = mail
-                .test(&address, "127.0.0.1")
+                .test(address.expose_secret(), "127.0.0.1")
                 .await
                 .map_err(anyhow::Error::msg)?;
             say!("Test email sent. {status}.");

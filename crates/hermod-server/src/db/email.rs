@@ -320,12 +320,17 @@ impl AppState {
     }
 
     pub async fn email_public(&self, peer: &str, request: Request) -> Event {
-        let reset = matches!(request, Request::Reset { .. });
+        // Public replies may repeat the supplied name but must reveal
+        // neither whether it is pending nor whether its address matches.
+        let reply = match &request {
+            Request::Reset { .. } => Some(Event::ResetRequested),
+            Request::ResendSignup { username, .. } => Some(Event::SignupCode {
+                username: username.clone(),
+            }),
+            _ => None,
+        };
         let result = self.public_action(peer, request).await;
-        if reset {
-            return Event::ResetRequested;
-        }
-        result.unwrap_or_else(problem)
+        reply.unwrap_or_else(|| result.unwrap_or_else(problem))
     }
 
     async fn public_action(&self, peer: &str, request: Request) -> anyhow::Result<Event> {
@@ -929,6 +934,50 @@ mod tests {
             db.expire_verifications().await?;
             assert!(!db.name_taken("Kim").await?);
             assert!(db.find_user("Bo").await?.is_some());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resend_has_one_answer_for_matching_and_unknown_signup_details() -> anyhow::Result<()> {
+        let (s, stub) = setup().await?;
+        let Signed::Verifying(_) = signup(&s, "Kim", None, Some(1)).await? else {
+            panic!()
+        };
+        drop(digits(&stub).await);
+        let operation = || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT operation FROM email_challenges WHERE purpose='signup'",
+            )
+            .fetch_one(&s.db.pool)
+        };
+        let first = operation().await?;
+        let limited = s
+            .email_public(
+                NET,
+                Request::ResendSignup {
+                    username: "Kim".into(),
+                    email: BOX.into(),
+                },
+            )
+            .await;
+        assert!(matches!(limited, Event::SignupCode{username} if username=="Kim"));
+        assert!(first == operation().await?);
+        // A separate mail worker has no one-minute cooldown from
+        // the initial signup. It uses the same database and address key.
+        let ready = AppState::open(s.config.clone(), s.db.clone(), false).await?;
+        for (name, email) in [("Ana", BOX), ("Kim", "ana@example.org"), ("Kim", BOX)] {
+            let answer = ready
+                .email_public(
+                    NET,
+                    Request::ResendSignup {
+                        username: name.into(),
+                        email: email.into(),
+                    },
+                )
+                .await;
+            assert!(matches!(answer,Event::SignupCode{username} if username==name));
+            assert_eq!(operation().await? != first, name == "Kim" && email == BOX);
         }
         Ok(())
     }
