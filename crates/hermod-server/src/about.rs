@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::FederationSection;
 use crate::{Config, Db};
 
-const KEY: &str = "about";
+pub(crate) const KEY: &str = "about";
 
 /// Longest terms or privacy policy, in characters.
 pub const MAX_POLICY: usize = 20_000;

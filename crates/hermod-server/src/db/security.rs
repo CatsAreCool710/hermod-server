@@ -178,7 +178,17 @@ impl Db {
     /// kept in the database with the server's other secrets. Back the
     /// database up: without this key no password works.
     pub async fn opaque_key(&self) -> anyhow::Result<ServerKey> {
-        if let Some(key) = self.stored_opaque_key().await? {
+        Self::opaque_key_in(&mut *self.pool.acquire().await?).await
+    }
+
+    async fn stored_opaque_key(&self) -> anyhow::Result<Option<ServerKey>> {
+        Self::key_in(&mut *self.pool.acquire().await?).await
+    }
+
+    pub(super) async fn opaque_key_in(
+        conn: &mut sqlx::SqliteConnection,
+    ) -> anyhow::Result<ServerKey> {
+        if let Some(key) = Self::key_in(&mut *conn).await? {
             return Ok(key);
         }
         use base64::Engine;
@@ -189,17 +199,22 @@ impl Db {
         sqlx::query("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)")
             .bind(OPAQUE_KEY_SETTING)
             .bind(fresh)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await?;
-        self.stored_opaque_key()
+        Self::key_in(&mut *conn)
             .await?
             .ok_or_else(|| anyhow::anyhow!("the OPAQUE key was not saved"))
     }
 
     /// The server's OPAQUE key as stored, if there is one.
-    async fn stored_opaque_key(&self) -> anyhow::Result<Option<ServerKey>> {
+    async fn key_in(conn: &mut sqlx::SqliteConnection) -> anyhow::Result<Option<ServerKey>> {
         use base64::Engine;
-        let Some(stored) = self.setting(OPAQUE_KEY_SETTING).await? else {
+        let Some(stored) =
+            sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key=?")
+                .bind(OPAQUE_KEY_SETTING)
+                .fetch_optional(conn)
+                .await?
+        else {
             return Ok(None);
         };
         let bytes = base64::engine::general_purpose::STANDARD

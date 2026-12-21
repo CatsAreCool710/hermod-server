@@ -19,7 +19,7 @@
 //! The steps, in order:
 //! 1. checks, 2. domain, 3. where apps connect, 4. web pages,
 //! 5. sign-ups, 6. federation, 7. email (see [`email_step`]),
-//! 8. database, 9. how the server presents itself, 10. review and write,
+//! 8. database backup, 9. how the server presents itself, 10. review and write,
 //! 11. the Owner account, 12. what is left to do.
 
 use std::io::IsTerminal;
@@ -157,7 +157,7 @@ fn placed(config: &Path, database: &str) -> PathBuf {
 
 /// Opens the database without changing it, if it exists.
 async fn existing_db(path: &Path) -> anyhow::Result<Option<Db>> {
-    if !path.exists() {
+    if !crate::initialized_database(path).await? {
         return Ok(None);
     }
     Ok(Some(Db::open_read_only(path).await?))
@@ -165,7 +165,7 @@ async fn existing_db(path: &Path) -> anyhow::Result<Option<Db>> {
 
 /// The defaults: the config file, or a fresh one's values, and the
 /// database's settings.
-async fn current(path: &Path) -> anyhow::Result<Current> {
+async fn current(path: &Path, answers: Option<&Answers>) -> anyhow::Result<Current> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -215,6 +215,24 @@ async fn current(path: &Path) -> anyhow::Result<Current> {
         plan.database = f.database.path.display().to_string();
         plan.backup_before_migrate = f.database.backup_before_migrate;
     }
+    let target = match answers {
+        Some(a) => a
+            .database
+            .as_ref()
+            .and_then(|d| d.path.clone())
+            .unwrap_or_else(|| plan.database.clone()),
+        None => ask_text(
+            "Database file (choosing another does not move the old one)",
+            &plan.database,
+        )?,
+    };
+    if target.trim().is_empty() {
+        bail!("Give the target database file.");
+    }
+    if target != plan.database {
+        say!("Switching databases. No accounts or settings will be copied from the old one.");
+    }
+    plan.database = target;
     let mut owners = Vec::new();
     let mut info = Info::default();
     if let Some(db) = existing_db(&placed(path, &plan.database)).await? {
@@ -240,6 +258,7 @@ async fn current(path: &Path) -> anyhow::Result<Current> {
             .filter(|a| a.role == Some(ServerRole::Owner))
             .map(|a| a.name)
             .collect();
+        db.close().await;
     }
     Ok(Current {
         text,
@@ -424,8 +443,7 @@ fn ask_all(now: &Plan) -> anyhow::Result<Plan> {
     email_step()?;
 
     say!();
-    say!("Step 8: Database.");
-    plan.database = ask_text("Database file", &now.database)?;
+    say!("Step 8: Database backup.");
     plan.backup_before_migrate = ask_yes(
         "Copy the database before an update changes its layout?",
         now.backup_before_migrate,
@@ -539,13 +557,8 @@ fn from_answers(now: &Plan, a: Answers) -> anyhow::Result<Plan> {
             plan.quic_key = none_if_empty(k);
         }
     }
-    if let Some(d) = a.database {
-        if let Some(p) = d.path {
-            plan.database = p;
-        }
-        if let Some(b) = d.backup_before_migrate {
-            plan.backup_before_migrate = b;
-        }
+    if let Some(b) = a.database.and_then(|d| d.backup_before_migrate) {
+        plan.backup_before_migrate = b;
     }
     if let Some(about) = a.about {
         let fail = |e: String| anyhow::anyhow!("about: {e}");
@@ -738,7 +751,14 @@ fn review(plan: &Plan) -> Vec<String> {
             }
         ),
         format!("Location: {}", or_none(&plan.location)),
-        format!("Contact email: {}", or_none(&plan.contact_email)),
+        format!(
+            "Contact email: {}",
+            if plan.contact_email.is_some() {
+                "set"
+            } else {
+                "none"
+            }
+        ),
         format!("Contact account: {}", or_none(&plan.contact_account)),
     ]
 }
@@ -746,7 +766,7 @@ fn review(plan: &Plan) -> Vec<String> {
 /// Where the old config file is copied before it is changed.
 fn backup_path(path: &Path) -> PathBuf {
     let stamp = jiff::Timestamp::now()
-        .strftime("%Y%m%d-%H%M%SZ")
+        .strftime("%Y%m%d-%H%M%S-%fZ")
         .to_string();
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".bak-{stamp}"));
@@ -761,7 +781,11 @@ fn like_folder(path: &Path, mode: u32, owner_too: bool) -> anyhow::Result<()> {
     let Some(folder) = path.parent() else {
         return Ok(());
     };
-    let st = stat(folder)?;
+    let st = stat(if folder.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        folder
+    })?;
     if rustix::process::geteuid().is_root() {
         let uid = owner_too.then(|| Uid::from_raw(st.st_uid));
         chown(path, uid, Some(Gid::from_raw(st.st_gid)))?;
@@ -836,7 +860,26 @@ pub async fn run(args: SetupArgs, path: &Path) -> anyhow::Result<()> {
             "Not running as root. Setup can write only what this user may; run it with sudo to change /etc/hermod."
         );
     }
-    let now = current(path).await?;
+    let answers: Option<Answers> = args
+        .answers
+        .as_ref()
+        .map(|file| -> anyhow::Result<_> {
+            let text = std::fs::read_to_string(file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            toml::from_str(&text).map_err(|e| {
+                let start = e.span().map_or(0, |s| s.start.min(text.len()));
+                let line = text.as_bytes()[..start]
+                    .iter()
+                    .filter(|&&c| c == b'\n')
+                    .count()
+                    + 1;
+                anyhow::anyhow!(
+                    "Invalid answers file at line {line}. Check the setting and its type."
+                )
+            })
+        })
+        .transpose()?;
+    let now = current(path, answers.as_ref()).await?;
     match &now.text {
         Some(_) => say!(
             "Found {}: its values, and the database's settings, are the defaults.",
@@ -854,17 +897,9 @@ pub async fn run(args: SetupArgs, path: &Path) -> anyhow::Result<()> {
         );
     }
 
-    let (plan, owner_answers) = match &args.answers {
-        Some(file) => {
-            let text = std::fs::read_to_string(file)
-                .with_context(|| format!("reading {}", file.display()))?;
-            let answers: Answers = toml::from_str(&text)
-                .with_context(|| format!("in the answers file {}", file.display()))?;
-            let owner = answers.owner.as_ref().map(|o| OwnerAnswers {
-                name: o.name.clone(),
-                password_file: o.password_file.clone(),
-                password_env: o.password_env.clone(),
-            });
+    let (plan, owner_answers) = match answers {
+        Some(mut answers) => {
+            let owner = answers.owner.take();
             (from_answers(&now.plan, answers)?, owner)
         }
         None => (ask_all(&now.plan)?, None),
@@ -889,6 +924,69 @@ pub async fn run(args: SetupArgs, path: &Path) -> anyhow::Result<()> {
         ),
     }
     let owner_needed = now.owners.is_empty();
+    let db_path = placed(path, &plan.database);
+    let owner = if owner_needed {
+        let (name, password) = match owner_answers.as_ref() {
+            Some(o) => (o.name.clone(), answers_password(o)?),
+            None if interactive => {
+                say!("Step 11: The first account is the server's Owner.");
+                (
+                    ask_text("Owner account name", "")?,
+                    crate::read_new_password(false)?,
+                )
+            }
+            None => bail!("the answers give no [owner], and the server has none yet"),
+        };
+        let name =
+            Db::check_setup_owner(&name, password.expose_secret()).map_err(crate::auth_error)?;
+        Some((name, password))
+    } else {
+        None
+    };
+    let info = Info {
+        languages: plan.languages.clone(),
+        location: plan.location.clone(),
+        contact_email: plan.contact_email.clone(),
+        contact_account: plan.contact_account.clone(),
+        ..now.info.clone()
+    };
+    info.check().map_err(anyhow::Error::msg)?;
+    let file = FileConfig::at_path(&new_text, path)?;
+    let runtime = file.runtime();
+    let update = SettingsChange {
+        name: Some(plan.name.clone().unwrap_or_default()),
+        description: Some(plan.description.clone().unwrap_or_default()),
+        accent: Some(plan.accent.clone().unwrap_or_default()),
+        accent_dark: Some(plan.accent_dark.clone().unwrap_or_default()),
+        signups: Some(plan.signups),
+        ..SettingsChange::default()
+    };
+    let settings = hermod_server::settings::from_config(&runtime)
+        .changed(&update)
+        .map_err(anyhow::Error::msg)?;
+    let target = existing_db(&db_path).await?;
+    if let (Some(db), Some((name, _))) = (&target, &owner) {
+        anyhow::ensure!(
+            !db.name_taken(name).await? && db.account_looks_like(name).await?.is_none(),
+            "Choose a distinct, unused Owner name."
+        );
+    }
+    if let Some(name) = &info.contact_account
+        && !owner
+            .as_ref()
+            .is_some_and(|(n, _)| hermod_proto::user_key(n) == hermod_proto::user_key(name))
+    {
+        let staff = match &target {
+            Some(db) => db.find_user(name).await?.is_some_and(|a| a.role.is_some()),
+            None => false,
+        };
+        anyhow::ensure!(staff, "The contact account must be on the server's staff.");
+    }
+    if let Some(db) = target {
+        db.close().await;
+    }
+    say!("Checking the proposed config:");
+    check_as_service(path, &new_text).await?;
     if args.dry_run {
         say!();
         say!("Dry run: nothing was written.");
@@ -902,52 +1000,79 @@ pub async fn run(args: SetupArgs, path: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // The config file: copied first, then written, then checked.
     let changed = now.text.as_deref() != Some(new_text.as_str());
-    if changed {
-        if now.text.is_some() {
-            let backup = backup_path(path);
-            std::fs::copy(path, &backup)
-                .with_context(|| format!("copying {} to {}", path.display(), backup.display()))?;
-            say!("Copied the old file to {}.", backup.display());
-            std::fs::write(path, &new_text)?;
-        } else {
-            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir)?;
-            }
-            std::fs::write(path, &new_text)?;
-            like_folder(path, 0o640, false)?;
-        }
-        say!("Wrote {}.", path.display());
-    }
-    say!();
-    say!("Config check:");
-    check_as_service(path, &new_text).await?;
-
-    // The database: settings and information, then the Owner.
-    let db_path = placed(path, &plan.database);
+    let staged = if changed {
+        Some(stage_config(path, &new_text)?)
+    } else {
+        None
+    };
+    // Reserve a new file exclusively. Only this invocation's uncommitted
+    // file is removed if setup fails. Never remove an existing database.
+    let fresh = if db_path.try_exists()? {
+        None
+    } else {
+        tempfile::NamedTempFile::new_in(folder(&db_path))?
+            .into_temp_path()
+            .persist_noclobber(&db_path)
+            .context("reserving the new database file")?;
+        Some(tempfile::TempPath::try_from_path(&db_path)?)
+    };
     let db = Db::open_with_backup(&db_path, DATABASE_CONNECTIONS, plan.backup_before_migrate)
         .await
         .with_context(|| format!("opening the database {}", db_path.display()))?;
-    let result = database_steps(
-        &db,
-        &plan,
-        &now,
-        owner_needed,
-        owner_answers.as_ref(),
-        interactive,
-    )
+    let result = async {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = db_path.as_os_str().to_os_string();
+            name.push(suffix);
+            let file = PathBuf::from(name);
+            if file.try_exists()? {
+                like_folder(&file, 0o600, true)?;
+            }
+        }
+        let tx = db
+            .stage_setup(
+                &settings,
+                &info,
+                owner.as_ref().map(|(n, p)| (n.as_str(), p.expose_secret())),
+                runtime.federation.new_accounts == config::NewAccounts::Local,
+            )
+            .await?;
+        let backup = publish_config(path, now.text.as_deref(), staged)?;
+        if let Err(error) = tx.commit().await {
+            if let Some(copy) = backup {
+                std::fs::rename(&copy, path).with_context(|| {
+                    format!(
+                        "Restore {} to {} before restarting.",
+                        copy.display(),
+                        path.display()
+                    )
+                })?;
+            } else if changed {
+                std::fs::remove_file(path).context("Rerun setup before starting the service.")?;
+            }
+            return Err(error.into());
+        }
+        Ok::<_, anyhow::Error>(())
+    }
     .await;
     db.close().await;
-    for file in ["", "-wal", "-shm"] {
-        let mut name = db_path.as_os_str().to_os_string();
-        name.push(file);
-        let file = PathBuf::from(name);
-        if file.exists() {
-            like_folder(&file, 0o600, true)?;
-        }
+    result.context(
+        "Setup was not completed. Check the error and rerun setup before starting the service.",
+    )?;
+    if let Some(fresh) = fresh {
+        fresh.keep()?;
     }
-    result?;
+    if changed {
+        say!("Wrote {}.", path.display());
+    }
+    if let Some((name, _)) = owner {
+        say!("Created {name}, the server's Owner.");
+    } else {
+        say!(
+            "The server has an Owner already ({}): skipped.",
+            now.owners.join(", ")
+        );
+    }
 
     say!();
     say!("Step 12: What is left. Setup runs none of these; run them yourself:");
@@ -957,70 +1082,67 @@ pub async fn run(args: SetupArgs, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn database_steps(
-    db: &Db,
-    plan: &Plan,
-    now: &Current,
-    owner_needed: bool,
-    owner_answers: Option<&OwnerAnswers>,
-    interactive: bool,
-) -> anyhow::Result<()> {
-    if plan.signups != now.plan.signups {
-        db.set_signup_mode(plan.signups).await?;
-    }
-    let change = SettingsChange {
-        name: Some(plan.name.clone().unwrap_or_default()),
-        description: Some(plan.description.clone().unwrap_or_default()),
-        accent: Some(plan.accent.clone().unwrap_or_default()),
-        accent_dark: Some(plan.accent_dark.clone().unwrap_or_default()),
-        ..SettingsChange::default()
-    };
-    let runtime = FileConfig::parse(&config_text(now.text.as_deref(), plan)?)?.runtime();
-    let before = hermod_server::settings::load(db, &runtime).await?;
-    let after = before.changed(&change).map_err(anyhow::Error::msg)?;
-    if after != before {
-        hermod_server::settings::save(db, &change, &after).await?;
-        say!("{}", hermod_server::settings::describe(&before, &after));
-    }
-
-    say!();
-    say!("Step 11: The Owner account.");
-    if owner_needed {
-        let (name, password) = match owner_answers {
-            Some(o) => (o.name.clone(), answers_password(o)?),
-            None if interactive => {
-                say!(
-                    "The first account is the server's Owner. Its password is typed twice at hidden prompts."
-                );
-                let name = ask_text("Owner account name", "")?;
-                (name, crate::read_new_password(false)?)
-            }
-            None => bail!("the answers give no [owner], and the server has none yet"),
-        };
-        let account =
-            crate::add_account(db, &name, &password, crate::NewRole::Owner, &runtime).await?;
-        say!("Created {}, the server's Owner.", account);
+/// Refuse a different file after interactive review. Return the copy
+/// to restore if the database commit fails.
+fn publish_config(
+    path: &Path,
+    previous: Option<&str>,
+    staged: Option<tempfile::NamedTempFile>,
+) -> anyhow::Result<Option<PathBuf>> {
+    if let Some(old) = previous {
+        anyhow::ensure!(
+            std::fs::read_to_string(path)? == old,
+            "The config changed. Run setup again."
+        );
     } else {
-        say!(
-            "The server has an Owner already ({}): skipped.",
-            now.owners.join(", ")
+        anyhow::ensure!(
+            !path.try_exists()?,
+            "The config was created. Run setup again."
         );
     }
-
-    let info = Info {
-        languages: plan.languages.clone(),
-        location: plan.location.clone(),
-        contact_email: plan.contact_email.clone(),
-        contact_account: plan.contact_account.clone(),
-        ..now.info.clone()
+    let Some(staged) = staged else {
+        return Ok(None);
     };
-    if info != now.info {
-        match hermod_server::about::save(db, &info).await? {
-            Ok(()) => say!("Saved the server information."),
-            Err(e) => bail!("{}", hermod_server::accounts::capitalize(&e)),
-        }
+    let backup = if let Some(old) = previous {
+        let copy = backup_path(path);
+        stage_config(path, old)?
+            .persist_noclobber(&copy)
+            .context("saving the previous config")?;
+        say!("Copied the old file to {}.", copy.display());
+        Some(copy)
+    } else {
+        None
+    };
+    say!("If interrupted, rerun setup with the same answers before starting the service.");
+    if previous.is_some() {
+        staged
+            .persist(path)
+            .context("publishing the checked configuration")?;
+    } else {
+        staged
+            .persist_noclobber(path)
+            .context("creating the checked configuration")?;
     }
-    Ok(())
+    Ok(backup)
+}
+
+fn folder(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn stage_config(path: &Path, text: &str) -> anyhow::Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(folder(path))?;
+    file.write_all(text.as_bytes())?;
+    like_folder(file.path(), 0o640, false)?;
+    if path.try_exists()? {
+        file.as_file()
+            .set_permissions(path.metadata()?.permissions())?;
+    }
+    file.as_file().sync_all()?;
+    Ok(file)
 }
 
 /// The commands setup leaves to the operator.
@@ -1118,6 +1240,19 @@ mod tests {
         );
         // Nothing to change: nothing changes.
         assert_eq!(config_text(Some(&second), &next).unwrap(), second);
+    }
+
+    #[test]
+    fn setup_never_replaces_another_operators_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hermod.toml");
+        for previous in [None, Some("before")] {
+            let staged = stage_config(&path, "ours").unwrap();
+            std::fs::write(&path, "changed").unwrap();
+            assert!(publish_config(&path, previous, Some(staged)).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "changed");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
     }
 
     #[test]

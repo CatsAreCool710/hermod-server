@@ -940,7 +940,14 @@ impl Db {
     /// Makes the OPAQUE record for `password` here, with both sides of
     /// OPAQUE in this process: for the command line and tests.
     async fn local_record(&self, username: &str, password: &str) -> Result<Vec<u8>, AuthError> {
-        let key = self.opaque_key().await?;
+        Self::make_local_record(self.opaque_key().await?, username, password).await
+    }
+
+    async fn make_local_record(
+        key: hermod_opaque::ServerKey,
+        username: &str,
+        password: &str,
+    ) -> Result<Vec<u8>, AuthError> {
         let (password, id) = (password.to_string(), crate::db::opaque_credential(username));
         // Argon2 is slow on purpose: off the async workers.
         tokio::task::spawn_blocking(move || hermod_opaque::register_locally(&key, &password, &id))
@@ -975,6 +982,22 @@ impl Db {
         local: bool,
         registration: Option<&email::Registration>,
     ) -> Result<Account, AuthError> {
+        let mut tx = self.pool.begin().await.map_err(anyhow::Error::from)?;
+        let account =
+            Self::register_in(&mut tx, username, record, kind, invite, local, registration).await?;
+        tx.commit().await.map_err(anyhow::Error::from)?;
+        Ok(account)
+    }
+
+    async fn register_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        username: &str,
+        record: &[u8],
+        kind: NewAccount,
+        invite: Option<&str>,
+        local: bool,
+        registration: Option<&email::Registration>,
+    ) -> Result<Account, AuthError> {
         let username = check_username(username)?;
         let (role, pending, note) = match kind {
             NewAccount::Active { admin } => {
@@ -983,14 +1006,13 @@ impl Db {
             NewAccount::Staff(role) => (Some(role), false, String::new()),
             NewAccount::Pending { note } => (None, true, note.chars().take(500).collect()),
         };
-        let mut tx = self.pool.begin().await.map_err(anyhow::Error::from)?;
         if let Some(code) = invite {
             let used: Option<i64> = sqlx::query_scalar(
                 "UPDATE invites SET uses_left = uses_left - 1, used = used + 1
                   WHERE hash = ? AND uses_left > 0 AND expires_at > unixepoch() RETURNING id",
             )
             .bind(token_hash(code.trim()))
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await
             .map_err(anyhow::Error::from)?;
             if used.is_none() {
@@ -1021,7 +1043,7 @@ impl Db {
         .bind(&skeleton)
         .bind(role == Some(ServerRole::Owner))
         .bind(role == Some(ServerRole::Moderator))
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await;
         if let Ok(done) = &result
             && done.rows_affected() == 0
@@ -1032,20 +1054,16 @@ impl Db {
             )
             .bind(&skeleton)
             .bind(&name_key)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await
             .map_err(anyhow::Error::from)?;
             return Err(AuthError::LooksLike(other.unwrap_or_default()));
         }
         if let (Some(registration), Ok(done)) = (registration, &result) {
             registration
-                .apply(&mut tx, done.last_insert_rowid(), pending)
+                .apply(tx, done.last_insert_rowid(), pending)
                 .await?;
         }
-        let result = match result {
-            Ok(done) => tx.commit().await.map(|()| done),
-            Err(e) => Err(e),
-        };
         match result {
             Ok(done) => Ok(Account {
                 id: done.last_insert_rowid(),
@@ -1064,6 +1082,88 @@ impl Db {
             }
             Err(e) => Err(AuthError::Internal(e.into())),
         }
+    }
+
+    /// Validate the Owner input identically during review and execution.
+    pub fn check_setup_owner(name: &str, password: &str) -> Result<String, AuthError> {
+        let name = check_username(name)?;
+        hermod_opaque::check_new_password(password).map_err(AuthError::Invalid)?;
+        Ok(name)
+    }
+
+    /// Prepare the database side of setup. The caller publishes its
+    /// staged configuration only once *all* these writes have succeeded.
+    pub async fn stage_setup(
+        &self,
+        settings: &hermod_proto::ServerSettings,
+        info: &crate::about::Info,
+        owner: Option<(&str, &str)>,
+        local: bool,
+    ) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+        use crate::settings::{ACCENT, ACCENT_DARK, DESCRIPTION, NAME};
+        info.check().map_err(anyhow::Error::msg)?;
+        crate::brand::check_accents(settings).map_err(anyhow::Error::msg)?;
+        let mut tx = self.begin_write().await?;
+        let has_owner: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE owner AND NOT pending)")
+                .fetch_one(&mut *tx)
+                .await?;
+        anyhow::ensure!(
+            has_owner != owner.is_some(),
+            "The Owner list changed. Run setup again."
+        );
+        if let Some((name, password)) = owner {
+            let name = Self::check_setup_owner(name, password)?;
+            let key = Self::opaque_key_in(&mut tx).await?;
+            let record = Self::make_local_record(key, &name, password).await?;
+            Self::register_in(
+                &mut tx,
+                &name,
+                &record,
+                NewAccount::Staff(ServerRole::Owner),
+                None,
+                local,
+                None,
+            )
+            .await?;
+        }
+        if let Some(name) = &info.contact_account {
+            let staff: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE name_key=? AND NOT pending
+                 AND (owner OR admin OR moderator))",
+            )
+            .bind(hermod_proto::user_key(name))
+            .fetch_one(&mut *tx)
+            .await?;
+            anyhow::ensure!(staff, "The contact account must be on the server's staff.");
+        }
+        let about = serde_json::to_string(info)?;
+        for (key, value) in [
+            ("signups", Some(settings.signups.as_str())),
+            (NAME, settings.name.as_deref()),
+            (DESCRIPTION, settings.description.as_deref()),
+            (ACCENT, settings.accent.as_deref()),
+            (ACCENT_DARK, settings.accent_dark.as_deref()),
+            (crate::about::KEY, Some(about.as_str())),
+        ] {
+            if let Some(value) = value {
+                sqlx::query(
+                    "INSERT INTO settings(key,value) VALUES (?,?)
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                     WHERE settings.value!=excluded.value",
+                )
+                .bind(key)
+                .bind(value)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                sqlx::query("DELETE FROM settings WHERE key=?")
+                    .bind(key)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        Ok(tx)
     }
 
     /// Whether `name` is taken, by an account or a sign-up waiting for
@@ -3711,6 +3811,35 @@ mod tests {
         assert!(crate::history::sweep(&state).await.is_err());
         assert_eq!(db.rooms_with_items().await?, ["a"]);
         assert!(db.announcements_after(0, 1).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn setup_rolls_back_owner_and_settings_when_information_cannot_be_saved()
+    -> anyhow::Result<()> {
+        let db = Db::open_in_memory().await?;
+        sqlx::query(
+            "CREATE TRIGGER fail_about BEFORE INSERT ON settings WHEN NEW.key='about'
+            BEGIN SELECT RAISE(ABORT,'no space'); END",
+        )
+        .execute(&db.pool)
+        .await?;
+        let mut settings = crate::settings::from_config(&crate::Config::default());
+        settings.name = Some("Example Talk".into());
+        settings.signups = hermod_proto::SignupMode::Open;
+        let info = crate::about::Info {
+            contact_account: Some("Kim".into()),
+            ..Default::default()
+        };
+        assert!(
+            db.stage_setup(&settings, &info, Some(("Kim", &new_secret())), false)
+                .await
+                .is_err()
+        );
+        assert!(db.find_user("Kim").await?.is_none());
+        assert!(db.setting("server_name").await?.is_none());
+        assert!(db.opaque_key_fingerprint().await?.is_none());
+        assert_eq!(db.signup_mode().await?, hermod_proto::SignupMode::Closed);
         Ok(())
     }
 

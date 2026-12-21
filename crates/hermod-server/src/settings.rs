@@ -13,10 +13,10 @@ use hermod_proto::{
 use crate::{Config, Db};
 use hermod_proto::moderation::{PacketLength, VoiceQuality};
 
-const NAME: &str = "server_name";
-const DESCRIPTION: &str = "server_description";
-const ACCENT: &str = "accent";
-const ACCENT_DARK: &str = "accent_dark";
+pub(crate) const NAME: &str = "server_name";
+pub(crate) const DESCRIPTION: &str = "server_description";
+pub(crate) const ACCENT: &str = "accent";
+pub(crate) const ACCENT_DARK: &str = "accent_dark";
 const TALK: &str = "talk_seconds";
 const VOICE_QUALITY: &str = "voice_quality";
 const VOICE_PACKET_MS: &str = "voice_packet_ms";

@@ -35,8 +35,10 @@ change them.
 The steps:
 
 1. **Checks.** Whether it runs as root, whether the config file exists
-   (then its values are the defaults), and whether the database's folder
-   exists.
+   (then its values are the defaults), and the database file to use.
+   Choosing another file switches databases. It copies no accounts,
+   preferences or server information. The chosen file supplies all
+   database defaults and determines whether setup needs a new Owner.
 2. **Domain**, the part after @ in people's addresses. Setup looks the
    name up and says which addresses it points at.
 3. **Where apps connect.** The WebSocket address, if not on the domain
@@ -49,7 +51,7 @@ The steps:
    3, anyone.
 6. **Federation**: on or off.
 7. **Email**: comes with email verification.
-8. **Database**: the file, and whether to copy it before an update.
+8. **Database backup** asks whether to copy it before an update.
 9. **How the server presents itself**: its name, description, accent
    colors, languages, location, and an optional contact. See
    [how the server presents itself](configuration.md#how-the-server-presents-itself).
@@ -57,7 +59,7 @@ The steps:
     config file, line by line, as a unified diff. "Write these changes?"
     Nothing is written before a yes. The old file is copied to
     `hermod.toml.bak-DATE` first, comments and order are kept, and
-    `config check` runs on the result.
+    the proposed configuration is checked before publication.
 11. **The Owner account** is created with its role in one transaction.
     On a first setup, its name, then its password
     twice at hidden prompts, as `user add --owner` asks. Skipped, with
@@ -113,6 +115,14 @@ password_file = "/root/kim-password"            # its first line
 
 `[owner]` is needed on a first setup, and ignored when the server has an
 Owner. An unknown key is an error, so a typo is caught.
+
+Stop the service before setup. A dry run also validates Owner input
+and checks any staff contact against the chosen database or proposed
+Owner. Setup writes the Owner and settings in one transaction. It
+stages the configuration beside the old file and restores the old
+configuration if the database commit fails. If power is lost during
+publication, rerun setup with the same answers before starting the
+service. Keep the dated backup until you have checked the result.
 
 ### A dry run
 

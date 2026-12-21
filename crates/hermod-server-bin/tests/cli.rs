@@ -6,7 +6,14 @@ use hermod_server::db::Db;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+// First-install fixtures exercise the actual default port. A simultaneous
+// probe in another fixture would be indistinguishable from a running
+// service. The occupied-port tests still hold their own sockets.
+static DEFAULT_LISTENER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn run(config: &Path, args: &[&str], stdin: Option<&str>) -> Output {
+    let _listener = matches!(args, ["config", "check", ..] | ["setup", ..])
+        .then(|| DEFAULT_LISTENER.lock().unwrap());
     use tokio::io::AsyncWriteExt;
     use tokio::time::{Duration, timeout};
 
@@ -81,6 +88,7 @@ fn a_command_whose_reader_went_away_ends_quietly() {
         None,
     );
     // A pipe that nobody reads: every write to it fails.
+    let _listener = DEFAULT_LISTENER.lock().unwrap();
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let out = Command::new(env!("CARGO_BIN_EXE_hermod-server"))
@@ -1861,6 +1869,56 @@ fn setup_from_an_answers_file_writes_the_config_settings_and_owner() {
             assert_eq!(info.contact_account.as_deref(), Some("kim"));
             assert!(!info.publish_blocked && !info.publish_numbers);
         });
+}
+
+#[test]
+fn setup_validates_the_final_database_and_never_applies_only_part_of_an_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let config = root.join("hermod.toml");
+    let answers = setup_answers(root, "");
+    let first = std::fs::read_to_string(&answers).unwrap();
+    let args = ["setup", "--answers", answers.to_str().unwrap()];
+    let reject = |text: &str| {
+        std::fs::write(&answers, text).unwrap();
+        for dry in [true, false] {
+            let mut call = args.to_vec();
+            if dry {
+                call.push("--dry-run");
+            }
+            assert!(!run(&config, &call, None).status.success());
+        }
+    };
+    reject(first.split("[owner]").next().unwrap());
+    reject(&first.replace("contact_account = \"kim\"", "contact_account = \"Sam\""));
+    assert!(!config.exists());
+    assert!(!root.join("hermod.db").exists());
+    std::fs::write(&answers, &first).unwrap();
+    ok(&config, &args, None);
+    let original = std::fs::read_to_string(&config).unwrap();
+    let switch = "[database]\npath='second.db'\n";
+    reject(switch);
+    assert!(!root.join("second.db").exists());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+    let second = first
+        .replace("\"kim\"", "\"Ana\"")
+        .replace("Example Talk", "Another Server")
+        .replace("approval", "closed");
+    std::fs::write(&answers, format!("{second}\n{switch}")).unwrap();
+    let out = ok(&config, &args, None);
+    assert!(out.contains("Created Ana"));
+    for (file, name, owner) in [
+        ("hermod.db", "Example Talk", "kim"),
+        ("second.db", "Another Server", "Ana"),
+        ("second.db", "Another Server", "Ana"),
+    ] {
+        std::fs::write(&answers, format!("[database]\npath='{file}'\n")).unwrap();
+        let out = ok(&config, &args, None);
+        assert!(
+            out.contains(&format!("Name: {name}"))
+                && out.contains(&format!("Owner already ({owner})"))
+        );
+    }
 }
 
 #[test]
