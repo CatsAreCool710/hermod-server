@@ -220,11 +220,7 @@ pub(crate) async fn start(state: AppState, quic: &QuicConfig) -> anyhow::Result<
         .with_context(|| format!("listening for QUIC on UDP {bind}"))?;
     let port = endpoint.local_addr()?.port();
     tracing::info!("QUIC on UDP {}", endpoint.local_addr()?);
-    let limits = &state.config.limits;
-    let gate = Arc::new(PreLogin::new(
-        limits.quic_waiting,
-        limits.quic_waiting_per_address,
-    ));
+    let gate = state.pre_login.clone();
     let stopping = state.stop.stopping.clone();
     tokio::spawn(async move {
         loop {
@@ -312,10 +308,12 @@ fn inbound(frame: &[u8]) -> Option<Inbound> {
 }
 
 /// Connections not logged in yet, counted per address and in all.
-struct PreLogin {
+pub(crate) struct PreLogin {
     total: Arc<Semaphore>,
     per_address: Mutex<HashMap<String, usize>>,
     most_per_address: usize,
+    upgrades: Semaphore,
+    released: tokio::sync::Notify,
 }
 
 impl Default for PreLogin {
@@ -325,11 +323,13 @@ impl Default for PreLogin {
 }
 
 impl PreLogin {
-    fn new(total: usize, per_address: usize) -> Self {
+    pub(crate) fn new(total: usize, per_address: usize) -> Self {
         PreLogin {
             total: Arc::new(Semaphore::new(total)),
             per_address: Mutex::new(HashMap::new()),
             most_per_address: per_address,
+            upgrades: Semaphore::new(per_address.min(total)),
+            released: tokio::sync::Notify::new(),
         }
     }
 }
@@ -338,27 +338,89 @@ impl PreLogin {
     /// A place for a new connection from `addr`, or None if there are
     /// too many waiting to log in.
     fn admit(self: &Arc<Self>, addr: &str) -> Option<PreLoginSlot> {
-        let key = crate::login_limits::limit_key(addr);
-        let mut per_address = self.per_address.lock();
-        let count = per_address.entry(key.clone()).or_default();
-        if *count >= self.most_per_address {
-            return None;
-        }
         let permit = self.total.clone().try_acquire_owned().ok()?;
+        let key = crate::login_limits::limit_key(addr);
+        self.claim(&key).then(|| self.slot(permit, key))
+    }
+
+    // A burst of saved logins behind one NAT can finish in waves.
+    // Wait *before* upgrading, without reading any WebSocket frames.
+    // Waiters count against the global ceiling and a smaller queue.
+    pub(crate) async fn upgrade(self: &Arc<Self>, addr: &str) -> Option<PreLoginSlot> {
+        let permit = self.total.clone().try_acquire_owned().ok()?;
+        let key = crate::login_limits::limit_key(addr);
+        if !self.claim(&key) {
+            let _waiting = self.upgrades.try_acquire().ok()?;
+            tokio::time::timeout(LOGIN_TIMEOUT, async {
+                loop {
+                    let released = self.released.notified();
+                    if self.claim(&key) {
+                        break;
+                    }
+                    released.await;
+                }
+            })
+            .await
+            .ok()?;
+        }
+        Some(self.slot(permit, key))
+    }
+
+    fn claim(&self, key: &str) -> bool {
+        let mut counts = self.per_address.lock();
+        let count = counts.entry(key.to_owned()).or_default();
+        if *count >= self.most_per_address {
+            return false;
+        }
         *count += 1;
-        Some(PreLoginSlot {
+        true
+    }
+
+    fn slot(self: &Arc<Self>, permit: OwnedSemaphorePermit, key: String) -> PreLoginSlot {
+        PreLoginSlot {
             _permit: permit,
+            reader: Reader::default(),
             gate: self.clone(),
             key,
-        })
+        }
     }
 }
 
 /// Held by a connection until it has logged in (or gone).
 pub(crate) struct PreLoginSlot {
     _permit: OwnedSemaphorePermit,
+    reader: Reader,
     gate: Arc<PreLogin>,
     key: String,
+}
+
+impl PreLoginSlot {
+    pub(crate) fn reader(&self) -> Reader {
+        self.reader.clone()
+    }
+    pub(crate) fn logged_in(self) {
+        self.reader
+            .0
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Reader(Arc<std::sync::atomic::AtomicBool>);
+impl Reader {
+    // Before login wait for the previous frame to leave the queue
+    // before even reading the next one. After login use normal buffering.
+    pub(crate) async fn reserve<'a>(
+        &self,
+        tx: &'a mpsc::Sender<Inbound>,
+    ) -> Option<mpsc::Permit<'a, Inbound>> {
+        let slots = if self.0.load(std::sync::atomic::Ordering::Acquire) {
+            1
+        } else {
+            tx.max_capacity()
+        };
+        tx.reserve_many(slots).await.ok()?.next()
+    }
 }
 
 impl Drop for PreLoginSlot {
@@ -370,6 +432,8 @@ impl Drop for PreLoginSlot {
                 per_address.remove(&self.key);
             }
         }
+        drop(per_address);
+        self.gate.released.notify_waiters();
     }
 }
 
@@ -506,9 +570,10 @@ async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, sl
 
     let (in_tx, from_client) = mpsc::channel::<Inbound>(INBOUND_QUEUE);
     let session_conn = conn.clone();
+    let admission = slot.reader();
     let reader = tokio::spawn(async move {
         let mut frames = FramedRead::new(recv, codec());
-        loop {
+        while let Some(permit) = admission.reserve(&in_tx).await {
             let item = tokio::select! {
                 // Audio that has arrived goes first: the message ending a
                 // turn is sent after its audio, and must not overtake it.
@@ -522,13 +587,11 @@ async fn connection(state: AppState, incoming: quinn::Incoming, addr: String, sl
                     None => break,
                 },
             };
-            if in_tx.send(item).await.is_err() {
-                break;
-            }
+            permit.send(item);
         }
     });
 
-    run_session(state, addr, from_client, tx, writer, None, Some(slot)).await;
+    run_session(state, addr, from_client, tx, writer, None, slot).await;
     // The session is over: stop reading, and close the connection if the
     // writer did not get to (it may have been cut short).
     reader.abort();
@@ -696,6 +759,39 @@ mod tests {
         assert!(matches!(inbound(&f), Some(Inbound::Binary(b, _)) if b == [1, 2]));
         assert!(inbound(&[9, 1]).is_none());
         assert!(inbound(&[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn pending_websocket_upgrades_are_bounded_and_wake_on_login() {
+        let gate = Arc::new(PreLogin::new(4, 1));
+        let first = gate.admit("192.0.2.1").unwrap();
+        let mut waiting = Box::pin(gate.upgrade("192.0.2.1"));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(gate.upgrade("192.0.2.1").await.is_none());
+        assert!(gate.upgrade("192.0.2.2").await.is_some());
+        first.logged_in();
+        let next = waiting.await.unwrap();
+        assert!(gate.admit("192.0.2.1").is_none());
+        drop(next);
+        assert!(gate.per_address.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn both_transports_share_admission_and_read_one_frame_before_login() {
+        let gate = Arc::new(PreLogin::new(1, 1));
+        let slot = gate.admit("192.0.2.1").unwrap();
+        assert!(gate.admit("192.0.2.2").is_none());
+        assert_eq!(gate.per_address.lock().len(), 1);
+        let (tx, mut rx) = mpsc::channel(crate::INBOUND_QUEUE);
+        let reader = slot.reader();
+        reader.reserve(&tx).await.unwrap().send(Inbound::Alive);
+        assert!(futures_util::poll!(Box::pin(reader.reserve(&tx))).is_pending());
+        slot.logged_in();
+        assert!(gate.admit("192.0.2.2").is_some());
+        reader.reserve(&tx).await.unwrap().send(Inbound::Alive);
+        assert_eq!(rx.len(), 2);
+        rx.close();
+        assert!(reader.reserve(&tx).await.is_none());
     }
 
     #[test]

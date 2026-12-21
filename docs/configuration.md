@@ -212,7 +212,8 @@ counts instead of `motd` and `motd_file` until `hermod-server motd
 
 - `max_seconds` (`60` to start with): the talk time limit, how long one
   person can talk at a time, in seconds, from 1 to 600. The server stops
-  anyone who talks longer. A channel's Admins can set a shorter limit for
+  anyone who talks longer. After a cut, the account waits three
+  seconds across all devices, including after reconnecting. A channel's Admins can set a shorter limit for
   their channel. Owners can change this from the apps.
 - `quality` (`"high"` to start with): the highest voice quality anyone
   talks at in the conversations this server hosts. It is one of
@@ -638,10 +639,13 @@ writes, these lines are commented out.
   under the service's `MemoryMax`.
 - `database_connections` (`8` to start with, at most 256): database
   connections. SQLite writes one at a time, and reads go in parallel.
-- `quic_waiting` (`256` to start with, at most 1,048,576): QUIC
-  connections that have not logged in yet, from everywhere together.
+- `quic_waiting` (`256` to start with, at most 1,048,576): QUIC and
+  WebSocket connections that have not logged in yet, counted together.
+  Only one incoming message can wait on each until login succeeds.
 - `quic_waiting_per_address` (`16` to start with, at most 1,048,576): the
   same, from one address. An IPv6 /64 counts as one address.
+  A burst of WebSocket upgrades can wait for that many places before
+  any frames are read. Waiting upgrades count against the total.
 - `pushes_at_once` (`128` to start with, at most 100,000): push
   notifications being sent at once.
 - `pushes_per_second_per_service` (`200` to start with, at most

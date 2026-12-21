@@ -143,8 +143,7 @@ struct RoomConn {
     input: crate::uplink::Input,
     audience: u32,
     quic: bool,
-    /// When the server last cut this connection's turn for its length.
-    cut_at: Option<Instant>,
+
     /// The account is invisible: the room's other connections are not
     /// told this one opened or left, nor given its number when they open
     /// the room ([`RoomRequest::Visibility`]).
@@ -229,6 +228,8 @@ pub struct Rooms {
     retiring_through: Option<RoomConnId>,
     conns: HashMap<RoomConnId, RoomConn>,
     rooms: HashMap<String, LiveRoom>,
+    /// A time-limit cut follows the account across reconnects.
+    cut_at: HashMap<String, Instant>,
     /// How much sound each connected account's talks may send, by the
     /// account and what the room's server allows
     /// ([`Rooms::talk_limit`]).
@@ -443,7 +444,7 @@ impl Rooms {
                 input: Default::default(),
                 audience: 0,
                 quic: false,
-                cut_at: None,
+
                 hidden: false,
                 keeps: HashMap::new(),
             },
@@ -1587,7 +1588,7 @@ impl Rooms {
             }
             return None;
         }
-        if c.cut_at.is_some_and(|at| at.elapsed() < FLOOR_COOLDOWN) {
+        if self.cooling_down(&c.account) {
             self.send(
                 conn,
                 &RoomEvent::Error {
@@ -1926,7 +1927,14 @@ impl Rooms {
         }
     }
 
+    fn cooling_down(&self, account: &str) -> bool {
+        self.cut_at
+            .get(account)
+            .is_some_and(|at| at.elapsed() < FLOOR_COOLDOWN)
+    }
+
     pub fn expire_talks(&mut self, max_talk: Duration) {
+        self.cut_at.retain(|_, at| at.elapsed() < FLOOR_COOLDOWN);
         self.stop_paused();
         let rooms = &self.rooms;
         let expired: Vec<RoomConnId> = self
@@ -1945,8 +1953,8 @@ impl Rooms {
             .collect();
         for conn in expired {
             self.talk_end(conn, End::Cut(Some("talk time limit reached")));
-            if let Some(c) = self.conns.get_mut(&conn) {
-                c.cut_at = Some(Instant::now());
+            if let Some(c) = self.conns.get(&conn) {
+                self.cut_at.insert(c.account.clone(), Instant::now());
             }
         }
     }
@@ -6603,6 +6611,33 @@ mod tests {
         assert!(
             matches!(reply,RoomEvent::Error{room:Some(room),request:Some(kind),edit:Some(id),..} if room=="room" && kind=="edit_unknown" && id==edit)
         );
+    }
+
+    #[test]
+    fn a_cut_follows_the_account_across_devices_and_reconnects() {
+        let mut rooms = Rooms::default();
+        let open = |rooms: &mut Rooms, account: &str, user| {
+            let (tx, rx) = crate::hub::out_queue(1024, &crate::hub::SendBudget::new(4096));
+            (
+                rooms.connect(Sink::Device(tx), account.into(), user, None),
+                rx,
+            )
+        };
+        let (first, _a) = open(&mut rooms, "kim@example.org", 1);
+        let (second, _b) = open(&mut rooms, "kim@example.org", 1);
+        let (sam, _c) = open(&mut rooms, "sam@example.org", 2);
+        rooms.conns.get_mut(&first).unwrap().talk = Some(("Lobby".into(), 1, Instant::now()));
+        rooms.expire_talks(Duration::ZERO);
+        assert!(rooms.cooling_down(&rooms.conns[&second].account));
+        assert!(!rooms.cooling_down(&rooms.conns[&sam].account));
+        rooms.disconnect(first);
+        rooms.disconnect(second);
+        let (again, _d) = open(&mut rooms, "kim@example.org", 1);
+        assert!(rooms.cooling_down(&rooms.conns[&again].account));
+        *rooms.cut_at.get_mut("kim@example.org").unwrap() -= FLOOR_COOLDOWN;
+        rooms.expire_talks(Duration::ZERO);
+        assert!(!rooms.cooling_down(&rooms.conns[&again].account));
+        assert!(rooms.cut_at.is_empty());
     }
 
     #[test]

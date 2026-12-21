@@ -359,6 +359,7 @@ pub struct AppState {
     quic: Arc<std::sync::OnceLock<quic::QuicInfo>>,
     /// What waits to go out to every connection together.
     send_budget: Arc<hub::SendBudget>,
+    pre_login: Arc<quic::PreLogin>,
     /// What owners change from the apps ([`settings`]), as last read.
     settings: Arc<parking_lot::RwLock<hermod_proto::ServerSettings>>,
     /// Stopping, and the connections to wait for then.
@@ -462,6 +463,10 @@ impl AppState {
             announce_now: Arc::default(),
             quic: Arc::default(),
             send_budget: hub::SendBudget::new(config.total_send_budget),
+            pre_login: Arc::new(quic::PreLogin::new(
+                config.limits.quic_waiting,
+                config.limits.quic_waiting_per_address,
+            )),
             stop: Arc::default(),
             restart: Arc::default(),
             restart_now: Arc::default(),
@@ -952,18 +957,22 @@ async fn ws_handler(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let addr = state.client_addr(peer, &headers);
+    let Some(slot) = state.pre_login.upgrade(&addr).await else {
+        return axum::http::StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
     // Room for MLS GroupInfos of large channels; audio frames are small.
     let span = tracing::info_span!("conn", id = %log_id());
     // One frame may not be bigger than a whole message.
     ws.max_message_size(MAX_WS_MESSAGE)
         .max_frame_size(MAX_WS_MESSAGE)
-        .on_upgrade(move |socket| handle_socket(state, socket, addr).instrument(span))
+        .on_upgrade(move |socket| handle_socket(state, socket, addr, slot).instrument(span))
+        .into_response()
 }
 
 /// The biggest WebSocket message, and frame, a client may send.
 const MAX_WS_MESSAGE: usize = 1024 * 1024;
 
-async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
+async fn handle_socket(state: AppState, socket: WebSocket, addr: String, slot: quic::PreLoginSlot) {
     // A stopping server waits for this connection to close.
     let _serving = state.stop.connections.token();
     let (mut sink, mut stream) = socket.split();
@@ -1032,20 +1041,22 @@ async fn handle_socket(state: AppState, socket: WebSocket, addr: String) {
     let writer = tokio::spawn(writer.in_current_span());
 
     let (in_tx, inbound) = mpsc::channel::<Inbound>(INBOUND_QUEUE);
+    let admission = slot.reader();
     let reader = tokio::spawn(async move {
-        while let Some(Ok(msg)) = stream.next().await {
+        while let Some(permit) = admission.reserve(&in_tx).await {
+            let Some(Ok(msg)) = stream.next().await else {
+                break;
+            };
             let item = match msg {
                 Message::Text(text) => Inbound::Text(text.to_string()),
                 Message::Binary(bytes) => Inbound::Binary(bytes.to_vec(), Instant::now()),
                 Message::Close(_) => break,
                 Message::Ping(_) | Message::Pong(_) => Inbound::Alive,
             };
-            if in_tx.send(item).await.is_err() {
-                break;
-            }
+            permit.send(item);
         }
     });
-    run_session(state, addr, inbound, tx, writer, Some(IDLE_LIMIT), None).await;
+    run_session(state, addr, inbound, tx, writer, Some(IDLE_LIMIT), slot).await;
     // Whatever ended the session, stop reading: the socket goes with it.
     reader.abort();
 }
@@ -1072,7 +1083,7 @@ pub(crate) async fn run_session(
     tx: OutTx,
     mut writer: tokio::task::JoinHandle<()>,
     idle: Option<Duration>,
-    pre_login: Option<quic::PreLoginSlot>,
+    pre_login: quic::PreLoginSlot,
 ) {
     let stopping = state.stop.stopping.clone();
     // A connection not logged in when the server stops is closed as going
@@ -1140,7 +1151,7 @@ pub(crate) async fn run_session(
     else {
         return finish(tx, writer).await;
     };
-    drop(pre_login);
+    pre_login.logged_in();
     // The account is named only at debug; the connection's id ties the
     // other lines to this one.
     tracing::info!(
