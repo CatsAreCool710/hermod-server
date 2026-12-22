@@ -133,6 +133,10 @@ impl Site {
     /// The password step of a login, as the login page's script does it:
     /// the answer to the form.
     async fn password_step(&self, name: &str) -> reqwest::Response {
+        self.password_then(name, "").await
+    }
+
+    async fn password_then(&self, name: &str, next: &str) -> reqwest::Response {
         let (login, request) = hermod_opaque::login_start(PASSWORD).unwrap();
         let (status, answer) = self
             .json(
@@ -149,6 +153,7 @@ impl Site {
             None,
             &[
                 ("username", name),
+                ("next", next),
                 ("login_id", answer["id"].as_str().unwrap()),
                 ("finalization", &finalization),
             ],
@@ -387,6 +392,22 @@ async fn authenticator_app_on_the_web() {
         )
         .await;
     site.browser(res).await;
+    // An app request remains at the second step until it is actually passed.
+    let next = "/oauth/authorize?state=abc";
+    let challenge = site.password_then("Kim", next).await;
+    assert!(!challenge.headers().contains_key("set-cookie"));
+    let page = challenge.text().await.unwrap();
+    assert_eq!(hidden(&page, "next"), next);
+    let id = hidden(&page, "id");
+    let done = site
+        .post(
+            "/login/code",
+            None,
+            &[("id", &id), ("code", &codes[1]), ("next", next)],
+        )
+        .await;
+    assert_eq!(done.headers()["location"], next);
+    assert!(done.headers().contains_key("set-cookie"));
 }
 
 #[tokio::test]

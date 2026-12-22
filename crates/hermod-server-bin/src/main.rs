@@ -582,7 +582,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Invite(cmd) => {
             logging::init_for_commands();
-            let config = FileConfig::load(&args.config)?.runtime();
+            let file = FileConfig::load(&args.config)?;
+            let web = cfg!(feature = "web") && file.web.enabled();
+            let config = file.runtime();
             let db = open_db(&args.config).await?;
             let request = match cmd {
                 InviteCommand::Create { uses, days } => hermod_proto::InviteRequest::Create {
@@ -594,7 +596,7 @@ async fn main() -> anyhow::Result<()> {
             };
             say!(
                 "{}",
-                hermod_server::accounts::invite_command(&db, &config, request).await?
+                hermod_server::accounts::invite_command(&db, &config, web, request).await?
             );
             Ok(())
         }

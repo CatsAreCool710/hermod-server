@@ -118,9 +118,24 @@ fn loopback_url(u: &url::Url) -> bool {
         )
 }
 
-/// Whether redirect URI `uri` is plain http to this computer.
-fn loopback(uri: &str) -> bool {
-    url::Url::parse(uri).is_ok_and(|u| loopback_url(&u))
+/// Whether an account client returns to this computer or to a native app.
+fn native_redirect(uri: &str) -> bool {
+    let Ok(u) = url::Url::parse(uri) else {
+        return false;
+    };
+    if !redirect_ok(uri) || !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
+    // RFC 8252 private-use schemes have a reverse-domain name and one slash.
+    loopback_url(&u)
+        || (u.scheme().contains('.')
+            && u.host().is_none()
+            && u.scheme().split('.').all(|label| !label.is_empty())
+            && uri
+                .split_once(':')
+                .is_some_and(|(_, path)| path.starts_with('/') && !path.starts_with("//"))
+            && u.path().len() > 1
+            && u.query().is_none())
 }
 
 /// Whether `given` is the registered redirect URI `registered`. A loopback
@@ -137,6 +152,9 @@ fn redirect_matches(registered: &str, given: &str) -> bool {
         && r.host_str() == g.host_str()
         && r.path() == g.path()
         && r.query() == g.query()
+        && g.fragment().is_none()
+        && g.username().is_empty()
+        && g.password().is_none()
 }
 
 /// The scopes in `requested` (or the app's own if none), if the app may
@@ -722,17 +740,15 @@ async fn register(
         );
     }
     // `account` makes the app one of the person's devices. Only an app
-    // on the person's own computer may ask for it: one with no secret
-    // that is sent back to this computer or logs in with a code, as
-    // Hermod's apps do. A website cannot.
+    // with a native callback or a device code may request it.
     let confidential = app.token_endpoint_auth_method != "none";
     if scopes.split(' ').any(|s| s == "account")
-        && (confidential || !uris.iter().all(|u| loopback(u)))
+        && (confidential || !uris.iter().all(|u| native_redirect(u)))
     {
         return api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_scope",
-            "only an app with no secret, sent back to http on 127.0.0.1 or logging in with a code, may ask for account",
+            "account requires a public app using a loopback or private-use callback with PKCE, or a device code",
         );
     }
     let website = app.website.trim();
@@ -772,7 +788,80 @@ async fn register(
     }
 }
 
-/// The approval page: GET shows it, POST answers it.
+fn valid_challenge(challenge: &str) -> bool {
+    hermod_proto::from_b64(challenge).is_some_and(|v| v.len() == 32)
+}
+
+/// Sign-up carries only a public authorization request. It does not issue
+/// a grant. The ordinary approval endpoint still makes that decision.
+pub(crate) struct AppSignup {
+    pub next: String,
+    pub pending: String,
+}
+
+pub(crate) async fn app_signup(state: &AppState, action: &str) -> Option<AppSignup> {
+    let query = web::after_login(action).strip_prefix("/oauth/authorize?")?;
+    let mut values = BTreeMap::new();
+    let next = {
+        let mut next = url::form_urlencoded::Serializer::new(String::new());
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            if !matches!(
+                key.as_ref(),
+                "response_type"
+                    | "client_id"
+                    | "redirect_uri"
+                    | "scope"
+                    | "state"
+                    | "code_challenge"
+                    | "code_challenge_method"
+                    | "login_hint"
+                    | "prompt"
+            ) {
+                return None;
+            }
+            if key != "prompt" {
+                next.append_pair(&key, &value);
+            }
+            if values.insert(key, value).is_some() {
+                return None;
+            }
+        }
+        format!("/oauth/authorize?{}", next.finish())
+    };
+    let get = |key: &str| values.get(key).map(|v| v.as_ref());
+    let redirect = get("redirect_uri")?;
+    if get("response_type")? != "code"
+        || get("code_challenge_method")? != "S256"
+        || !valid_challenge(get("code_challenge")?)
+        || !native_redirect(redirect)
+        || get("state")?.is_empty()
+    {
+        return None;
+    }
+    let client = state.db().oauth_client(get("client_id")?).await.ok()??;
+    if client.confidential
+        || !client
+            .redirect_uris
+            .iter()
+            .any(|u| redirect_matches(u, redirect))
+        || !negotiated(&client, get("scope"))?
+            .split_whitespace()
+            .any(|s| s == "account")
+    {
+        return None;
+    }
+    let mut pending = url::Url::parse(redirect).ok()?;
+    pending
+        .query_pairs_mut()
+        .append_pair("error", "approval_pending")
+        .append_pair("state", get("state")?);
+    Some(AppSignup {
+        next,
+        pending: pending.into(),
+    })
+}
+
+/// GET shows approval or registration. POST answers approval.
 async fn authorize(
     State(state): State<AppState>,
     method: axum::http::Method,
@@ -785,6 +874,18 @@ async fn authorize(
         .path_and_query()
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| "/oauth/authorize".into());
+    if method == axum::http::Method::GET
+        && request
+            .query()
+            .and_then(|q| q.unique_value("prompt"))
+            .as_deref()
+            == Some("create")
+    {
+        let Some(app) = app_signup(&state, &action).await else {
+            return bad_request("This app cannot start sign-up.");
+        };
+        return web::signup_for_app(&state, &app.next).await;
+    }
     let Some(session) = web::session(&state, &jar).await else {
         return Redirect::to(&web::login_url(&action)).into_response();
     };
@@ -810,6 +911,20 @@ async fn authorize(
     let Some(client) = client else {
         return bad_request("This app is not registered on this server.");
     };
+    if client.scopes.split_whitespace().any(|s| s == "account") {
+        let Some(q) = request.query() else {
+            return bad_request("Missing authorization request.");
+        };
+        if client.confidential
+            || !client.redirect_uris.iter().all(|uri| native_redirect(uri))
+            || q.unique_value("code_challenge_method").as_deref() != Some("S256")
+            || !q
+                .unique_value("code_challenge")
+                .is_some_and(|c| valid_challenge(&c))
+        {
+            return bad_request("This app needs a public native callback and PKCE S256.");
+        }
+    }
     let consent = Consent {
         session,
         client: Some(client.clone()),

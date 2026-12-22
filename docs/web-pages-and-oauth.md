@@ -210,7 +210,8 @@ Every page is sent with:
 - A Content-Security-Policy that allows no scripts at all, no framing, no
   base URL, and forms only to this site:
   `default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`.
-- On password pages only, the same with `script-src 'self'
+- On the link page, only the script with its pinned SHA-384 digest may run. It has no network access through script requests.
+- On password pages, the same with `script-src 'self'
   'wasm-unsafe-eval'` and `connect-src 'self'` added, and the scripts
   checked by Subresource Integrity.
 - `Referrer-Policy: no-referrer`, since login links carry a token.
@@ -252,6 +253,21 @@ describes; or an app's own scheme with a dot in it, such as
 `org.example.app:/callback`. The out-of-band
 `urn:ietf:wg:oauth:2.0:oob` is not supported.
 
+### Creating an account from an app
+
+Desktop and Android discover the server before opening these pages.
+A `login_hint` fills in the name only. The account that approves the
+request determines which profile the app opens. Android registers
+`fail.terrible.dev.hermod:/callback` and supplies PKCE S256 like desktop.
+
+With `prompt=create` the app opens sign-up. The usual rules, invite and
+email checks apply. An active account continues to **Allow** without a
+second login. The email form carries a one-use reference to the same
+account and request in memory for five minutes. If the step expires,
+finish verifying the address and log in from the app. An account awaiting
+Admin approval returns a status to the app without granting access.
+Existing accounts still complete any required second factor before consent.
+
 ### The device grant
 
 Apps with no browser at hand, such as the terminal apps, use the device
@@ -286,8 +302,9 @@ An app that only does this registers with no redirect URIs.
   the app becomes one of the account's devices, with its keys, as if it
   had logged in with the password. It is a staff device only if `admin`
   was approved with it. Only an app with no secret whose redirect URIs are
-  all plain HTTP to this computer, or that has none and logs in with a
-  code, may register for it. The **Allow an app** page at `/device` gives
+  all loopback addresses or private app schemes with a single slash
+  can register for it. A device-code app can register with no redirects.
+  Web addresses on other computers cannot receive this scope. The **Allow an app** page at `/device` gives
   the same warning.
 
 App tokens last a year from their last use, as device tokens do, and show
@@ -304,3 +321,16 @@ On `/signup`, paste an invite into **Invite code**. Even a closed server accepts
 **Delete your account** lists which channels will end, pass to a successor or stay with other Owners. Enter your account name, password and any second step. Logged-in devices can stop deletion during the shared reset wait. The server checks the review again at execution. A changed review cancels deletion. Completed deletion cannot be undone. App deletion still requires the device signature and prior ownership settlement.
 
 Staff can close an account from `/admin`. They see the verification date on the account page. Owners can change verification, reset, wait, address limit and server rules and send test mail. SMTP credentials stay on the host.
+
+## Shared links
+
+Only `/open` goes to the server. The shared information follows the hash.
+The heading names the destination from the fragment. The script clears
+the address bar and tries once to open the app. **Open in Hermod** tries
+again. **Copy link** copies the app form for a portable copy. For a
+server invite, **Create an account here** takes the code to `/signup`
+in a fragment. Neither page uses the query string for link details.
+
+Owners can set **App downloads** under **Branding** on `/admin/server`.
+Use public HTTPS addresses without a login, query or fragment. Both are
+empty at first. A saved address appears here and on the home page.

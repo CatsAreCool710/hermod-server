@@ -414,3 +414,12 @@ itself cannot authorize deletion on a device.
 The SMTP relay receives the typed address and a plain six-digit code. Use a relay you trust and review its retention and logging. Hermod sends no conversation data, links or images. The database keeps keyed SHA-256 HMACs and timestamps. Someone with both the database and the separate key can test a guessed address. Account deletion removes its hash. Staff see only verification status and date. Addresses and codes stay out of federation, the directory, reports, the key log and application logs. Keep request bodies and shell arguments out of operator logs too.
 
 The bounded mail worker sends after the database write. Delivery is limited to one code a minute per address and network, five per address and twenty per network per day. Mail failures never block a login.
+
+## Shared links
+
+Only `/open` goes to the server. The shared information follows the hash.
+The visitor contacts the sharer's server, which sees the IP address.
+The shipping script keeps the fragment on the device. A changed script
+could use the key and ticket in a private channel link to join and hear
+future conversations. Members would see the new member. **Copy app link**
+avoids the web page, and browser history may retain a web link.

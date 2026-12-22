@@ -313,6 +313,10 @@ struct ServerForm {
     csrf: String,
     action: String,
     #[serde(default)]
+    desktop: String,
+    #[serde(default)]
+    android: String,
+    #[serde(default)]
     name: String,
     #[serde(default)]
     description: String,
@@ -352,6 +356,15 @@ async fn admin_server_save(
         return not_owner(&s);
     }
     let f = match form.action.as_str() {
+        "downloads" => match crate::open::Downloads::new(form.desktop, form.android) {
+            Some(downloads) => match downloads.save(&state).await {
+                Ok(()) => Flash::Ok("Saved the app download links.".into()),
+                Err(error) => return internal(error),
+            },
+            None => Flash::Problem(
+                "Use public HTTPS download addresses without a login, query or fragment.".into(),
+            ),
+        },
         "brand" => {
             let request = AdminRequest::SetSettings {
                 change: SettingsChange {
@@ -462,6 +475,7 @@ async fn admin_server_view(
         Ok(kept) => kept,
         Err(e) => return internal(e),
     };
+    let downloads = crate::open::Downloads::load(state).await;
     let has_logo = site_brand().is_some_and(|b| b.logo.is_some())
         || state
             .db()
@@ -501,6 +515,17 @@ async fn admin_server_view(
         html! {
             (flash(&f))
             p { "How the server presents itself on its pages and to the apps before people sign up. " a href="/about" { "See the about page" } "." }
+            section class="card" {
+                h2 { "App downloads" }
+                p { "Public HTTPS addresses for the home and link pages. Leave a field empty to hide that download." }
+                form method="post" action="/admin/server" {
+                    (csrf)
+                    input type="hidden" name="action" value="downloads";
+                    (text("desktop", "Desktop download", None, &downloads.desktop, 2048))
+                    (text("android", "Android download", None, &downloads.android, 2048))
+                    button type="submit" { "Save app downloads" }
+                }
+            }
             section class="card" {
                 h2 { "Name, description and colors" }
                 form method="post" action="/admin/server" {

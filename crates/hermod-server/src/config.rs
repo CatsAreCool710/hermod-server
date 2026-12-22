@@ -1250,7 +1250,7 @@ max_seconds = {max}
 # The highest voice quality anyone talks at in the conversations this server
 # hosts: minimal, ultra-low, very-low, low, medium, standard, high or uhq. A
 # lower one takes less of the server's network, but for medium, which
-# takes more than standard in 40 ms packets.
+# takes as much as standard in 40 ms packets.
 quality = "high"
 # The shortest packets of voice, in ms: 10, 20 or 40.
 # With 10, voice is heard 10 ms sooner and takes about 44 kbit/s more for

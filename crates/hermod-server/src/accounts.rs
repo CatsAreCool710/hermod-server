@@ -18,6 +18,28 @@ use crate::{AppState, Config, admin};
 /// which account.
 const LOOKS_LIKE_ANOTHER: &str = "That name looks too much like the name of an account that already exists. Choose another name.";
 
+/// Carry the authorization request through a sign-up code, for the
+/// lifetime of one login step. No email address or code is kept here.
+pub fn await_signup_email(
+    state: &AppState,
+    account: &Account,
+    next: String,
+) -> Result<String, AuthError> {
+    state.auth.put(Step::WebSignup {
+        user: account.id,
+        name: account.username.clone(),
+        next,
+    })
+}
+
+/// Take the continuation once, after verification of the same name.
+pub fn signup_verified(state: &AppState, id: &str, username: &str) -> Option<(i64, String)> {
+    let Step::WebSignup { user, name, next } = state.auth.take(id)? else {
+        return None;
+    };
+    (name == username).then_some((user, next))
+}
+
 /// A sign-up that went through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signed {
@@ -533,13 +555,14 @@ pub async fn forget_device(
 }
 
 /// The link an invitation's code goes out in.
-pub fn invite_link(config: &Config, code: &str) -> String {
+pub fn invite_link(config: &Config, code: &str, web: bool) -> String {
+    let origin = web.then(|| crate::web_base(config, &Default::default()));
     InviteLink {
         domain: config.domain.clone(),
         server: config.websocket_url.clone(),
         code: code.to_string(),
     }
-    .to_string()
+    .share(origin.as_deref())
 }
 
 /// Who asks about invitations.
@@ -593,7 +616,7 @@ pub async fn invite(
                 .create_invite(Some(who.user_id), uses, days)
                 .await?;
             Ok(Ok(ServerMessage::InviteCreated {
-                link: invite_link(&state.config, &made.code),
+                link: invite_link(&state.config, &made.code, state.web_login),
                 invite: made.info,
                 code: made.code,
             }))
@@ -630,6 +653,7 @@ pub use crate::clock::when;
 pub async fn invite_command(
     db: &Db,
     config: &Config,
+    web: bool,
     request: InviteRequest,
 ) -> anyhow::Result<String> {
     match request {
@@ -648,7 +672,7 @@ pub async fn invite_command(
                 id = made.info.id,
                 until = when(made.info.expires_at),
                 code = made.code,
-                link = invite_link(config, &made.code),
+                link = invite_link(config, &made.code, web),
             ))
         }
         InviteRequest::List => {
