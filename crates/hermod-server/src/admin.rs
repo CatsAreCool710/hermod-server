@@ -443,20 +443,14 @@ async fn run(
                 .await
                 .map_err(internal)?;
             *state.settings.write() = after.clone();
-            if (
-                before.talk_seconds,
-                before.voice_quality,
-                before.voice_packet_ms,
-            ) != (
-                after.talk_seconds,
-                after.voice_quality,
-                after.voice_packet_ms,
-            ) {
+            if before.voice_limits() != after.voice_limits() {
                 state.rooms.lock().limits_changed(
                     state.max_talk(),
                     after.voice_quality,
                     after.voice_packet_ms,
                 );
+                // Some devices have no open rooms, or only remote ones.
+                crate::history::send_all(state, &ServerMessage::VoiceLimits(after.voice_limits()));
             }
             if before.name != after.name {
                 crate::history::send_all(

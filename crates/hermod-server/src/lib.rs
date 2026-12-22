@@ -2659,6 +2659,8 @@ async fn login(
             None
         }
     };
+    let settings = state.settings();
+    let voice_limits = settings.voice_limits();
     let mut welcome = vec![ServerMessage::Welcome {
         report_times: state.config.reports.times(),
         name: account.username.clone(),
@@ -2666,18 +2668,18 @@ async fn login(
         domain,
         server: SERVER_NAME.into(),
         role: account.role,
-        auto_join: state.settings().channels.auto_join,
+        auto_join: settings.channels.auto_join,
         device_token: new_token.clone(),
         push_key: state.push.as_ref().map(|p| p.public_key().to_string()),
         identity,
         devices,
         device_list,
         motd,
-        history: state.settings().history,
-        talk_seconds: state.settings().talk_seconds,
+        history: settings.history,
+        voice_limits,
         keep,
         now: history::now(),
-        server_name: state.settings().name,
+        server_name: settings.name,
         server_keys: match federation::keys::published(&state.db, history::now()).await {
             Ok(keys) => keys,
             Err(e) => {

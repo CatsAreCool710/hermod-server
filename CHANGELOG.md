@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Tell every app the voice limits at login and when they change, even without an open room. Upgrade the server and apps together.
+
 - Offer UHQ as a server and channel limit, keeping High as the initial server limit. Count the new voice rates and keep complete UHQ turns in Echo and history.
 
 - Let public apps use private callbacks with PKCE S256 for account access. Continue sign-up through email verification to app approval and return pending requests without issuing a login.

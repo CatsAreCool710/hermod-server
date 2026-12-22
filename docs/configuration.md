@@ -233,6 +233,9 @@ counts instead of `motd` and `motd_file` until `hermod-server motd
   within it. Each person chooses their own quality within that range.
   Owners can change the server limit from the apps. To offer UHQ,
   raise the limit to `"uhq"`. Automatic quality still starts at Standard.
+  Apps receive the home server's talk time, quality and packet limits at
+  login and whenever an Owner changes one, even with no rooms open.
+  Conversations hosted elsewhere follow their own server's limits.
 
   | Quality | Sound | One packet | Sent for each listener |
   |---------|-------|------------|------------------------|

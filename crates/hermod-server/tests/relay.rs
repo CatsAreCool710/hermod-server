@@ -1661,7 +1661,10 @@ async fn owners_run_the_server_and_choose_its_admins() {
         matches!(
             welcome,
             ServerMessage::Welcome {
-                talk_seconds: 20,
+                voice_limits: hermod_proto::VoiceLimits {
+                    talk_seconds: 20,
+                    ..
+                },
                 ..
             }
         ),
@@ -3347,6 +3350,54 @@ async fn talk_reaches_the_room_one_at_a_time() {
         recv_room(&mut ana.ws).await,
         RoomEvent::Error { request: Some(request), room: Some(id), press: Some(press), message, .. } if press == ana.ws.press && id == elsewhere.id() && request == "talk_start" && message == "Open the conversation first."
     ));
+}
+
+/// No device needs a room or a staff role to learn the home limits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voice_limits_arrive_at_login_and_change_without_an_open_room() {
+    use hermod_proto::VoiceLimits;
+    use hermod_proto::moderation::{PacketLength, VoiceQuality};
+
+    let server = start().await;
+    server.db.set_owner("Kim", true).await.unwrap();
+    let mut kim = login(&server.url, "Kim").await;
+    let (mut sam, welcome) = login_as(&server.url, "Sam", "sam-device").await;
+    let ServerMessage::Welcome { voice_limits, .. } = welcome else {
+        unreachable!()
+    };
+    assert_eq!(
+        voice_limits,
+        VoiceLimits {
+            talk_seconds: 60,
+            voice_quality: VoiceQuality::High,
+            voice_packet_ms: PacketLength::Ms10,
+        }
+    );
+    let next = VoiceLimits {
+        talk_seconds: 90,
+        voice_quality: VoiceQuality::Uhq,
+        voice_packet_ms: PacketLength::Ms20,
+    };
+    send(
+        &mut kim,
+        ClientMessage::Admin(AdminRequest::SetSettings {
+            change: SettingsChange {
+                talk_seconds: Some(next.talk_seconds),
+                voice_quality: Some(next.voice_quality),
+                voice_packet_ms: Some(next.voice_packet_ms),
+                ..Default::default()
+            },
+        }),
+    )
+    .await;
+    let changed = wait_for(&mut sam, |event| match event {
+        ServerMessage::VoiceLimits(limits) => Some(limits),
+        _ => None,
+    })
+    .await;
+    assert_eq!(changed, next);
+    let (_, welcome) = login_as(&server.url, "Ana", "ana-device").await;
+    assert!(matches!(welcome, ServerMessage::Welcome { voice_limits, .. } if voice_limits == next));
 }
 
 /// A server's Owners set the highest voice quality. Every connection in
