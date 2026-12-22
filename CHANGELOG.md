@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Make the federation test send a refused part of a long voice message again, as a real server does.
+
 - Tell every app the voice limits at login and when they change, even without an open room. Upgrade the server and apps together.
 
 - Offer UHQ as a server and channel limit, keeping High as the initial server limit. Count the new voice rates and keep complete UHQ turns in Echo and history.

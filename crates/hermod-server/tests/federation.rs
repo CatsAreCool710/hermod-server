@@ -2886,26 +2886,37 @@ async fn a_hub_that_is_not_what_it_should_be_is_not_believed() {
     // is not kept.
     let too_long = vec![vec![6u8; 1000]; hermod_proto::MAX_STORED_TURN / 1000 + 1];
     let parts = hermod_proto::turn_parts(&too_long);
-    let last = 6 + parts.len() as u64;
+    // It is more than the follower takes from one hub at once, so a part
+    // can be refused. As a real hub does, wait for the answer to each
+    // and send one that was not taken again.
+    while !matches!(
+        hub_hears(&mut hub)
+            .await
+            .expect("the follower closed the link"),
+        LinkFrame::Delivered { through: 6 }
+    ) {}
     for (n, (from, frames)) in parts.iter().enumerate() {
         let mut part = turn(7 + n as u64, &room, 10, frames.to_vec(), 10);
         if let DeliveryItem::Turn { from: at, more, .. } = &mut part.item {
             *at = *from;
             *more = n + 1 < parts.len();
         }
-        hub_says(
-            &mut hub,
-            &LinkFrame::Deliver {
-                deliveries: vec![part],
-            },
-        )
-        .await;
-    }
-    loop {
-        match hub_hears(&mut hub).await {
-            Some(LinkFrame::Delivered { through }) if through == last => break,
-            Some(_) => continue,
-            None => panic!("the follower closed the link"),
+        let id = part.id;
+        let part = LinkFrame::Deliver {
+            deliveries: vec![part],
+        };
+        hub_says(&mut hub, &part).await;
+        loop {
+            match hub_hears(&mut hub).await {
+                Some(LinkFrame::Delivered { through }) if through == id => break,
+                Some(LinkFrame::Delivered { through }) => {
+                    assert_eq!(through, id - 1, "a part was passed over");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    hub_says(&mut hub, &part).await;
+                }
+                Some(_) => continue,
+                None => panic!("the follower closed the link"),
+            }
         }
     }
     let stored = sam.stored().await;
