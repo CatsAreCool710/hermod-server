@@ -683,7 +683,7 @@ is stored.
 ### What is not kept
 
 - Voice messages shorter than half a second.
-- Of a longer voice message, anything past about 6 MiB of sound: the
+- Of a longer voice message, anything past about 8 MiB of sound: the
   rest goes only to those listening live. That is a talk as long as the
   longest talk time limit, 10 minutes, at the highest quality in 10 ms
   packets, so a talk within the limit is always kept whole. A device
@@ -1465,10 +1465,10 @@ conversations your server hosts.
   audio frame to the hosting server and, at the same moment, to its own
   other people in the conversation. The hosting server sends one copy
   to each other server with people in the conversation, however many
-  listen there: about 59 kbit/s of sealed sound for each such server
+  listen there: about 71 kbit/s of sealed sound for each such server
   while someone talks at standard quality in 10 ms packets, and about
-  83 kbit/s at high. In 20 ms packets it is about 42 kbit/s and about
-  66 kbit/s. No server keeps frames back: each is passed on as it arrives.
+  87 kbit/s at High or 107 kbit/s at UHQ. In 20 ms packets those
+  rates are about 54, 70 and 90 kbit/s. No server keeps frames back: each is passed on as it arrives.
   The audio stays end-to-end encrypted, and no server can hear it.
   A release can arrive on the WebSocket ahead of the last audio.
   Each stream is bound to its grant. The first server releases a
@@ -1500,7 +1500,7 @@ conversations your server hosts.
   other server with people in the conversation once the talker has
   finished. Each of those keeps it for its own people, under its own
   `[history]` settings, whether or not anyone there was listening. A
-  voice message is at most about 6 MiB, and goes in parts that each fit
+  voice message is at most about 8 MiB, and goes in parts that each fit
   one frame of the link, one delivery after another. A server keeps it
   once every part has come.
 - **Push notifications** stay with each person's own server. When
@@ -1908,22 +1908,22 @@ log says a limit was reached, raise that one in
 [`[limits]`](configuration.md#limits). What grows with a server:
 
 - **Bandwidth, mostly.** Audio at standard quality in 10 ms packets is
-  about 113 kbit/s for each person listening to someone talk, with all
-  overheads, and about 137 kbit/s at high quality. The server sends
+  about 125 kbit/s for each person listening to someone talk, with all
+  overheads, and about 141 kbit/s at High or 161 at UHQ. The server sends
   each listener their own copy, so one person talking at standard
-  quality in a channel of 500 sends about 56 Mbit/s. Outgoing bandwidth
+  quality in a channel of 500 sends about 62 Mbit/s. Outgoing bandwidth
   is usually the first limit reached; CPU and memory barely move with
   audio. Two settings under `[talk]`, which Owners also change in the
   apps, lower it. With `packet_ms = 20`, standard quality is about
-  68 kbit/s for each listener and high quality about 92 kbit/s, so the
-  channel of 500 takes about 34 Mbit/s, and voice is heard 10 ms later.
-  With `packet_ms = 40`, standard quality is about 46 kbit/s and voice
-  is heard 30 ms later; high quality stays in 20 ms packets. An app
+  80 kbit/s for each listener, High about 96 and UHQ about 116. At Standard the
+  channel of 500 takes about 40 Mbit/s, and voice is heard 10 ms later.
+  With `packet_ms = 40`, standard quality is about 58 kbit/s and voice
+  is heard 30 ms later; High and UHQ stay in 20 ms packets. An app
   whose connection does badly sends longer packets by itself, unless
   its person chose a length. A lower `quality` lowers it further: at
   `low`, a talk is about 39 kbit/s for each listener with all
   overheads, at `ultra-low` about 11 kbit/s and at `minimal` about
-  6 kbit/s. `medium` is about 54 kbit/s, more than standard quality
+  6 kbit/s. `medium` is about 58 kbit/s, the same as Standard
   in 40 ms packets: each of its packets carries the one before it
   too. [Configuration](configuration.md) has the table.
 - **Memory.** Each connection costs little while it keeps up. What can

@@ -6015,7 +6015,7 @@ fn rule_quality(room: &str, channel: &Option<ChannelState>) -> Option<VoiceQuali
         .as_ref()
         .and_then(|c| server_rules(c, room))
         .and_then(|p| p.quality)
-        .map(|range| range.keep(VoiceQuality::High))
+        .map(|range| range.keep(VoiceQuality::Uhq))
 }
 
 fn rule_listeners(room: &str, channel: &Option<ChannelState>) -> Vec<String> {

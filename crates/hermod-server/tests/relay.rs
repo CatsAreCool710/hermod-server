@@ -3522,7 +3522,11 @@ async fn a_quality_cap_refuses_a_higher_quality_at_any_packet_length() {
         matches!(event, RoomEvent::Error { request: Some(request), message, .. }
             if request == "talk_start" && message.ends_with(&format!("allowed here: {most}.")))
     };
-    for quality in [VoiceQuality::Standard, VoiceQuality::High] {
+    for quality in [
+        VoiceQuality::Standard,
+        VoiceQuality::High,
+        VoiceQuality::Uhq,
+    ] {
         kim.ask_to_talk(&key, b"", quality).await;
         assert!(
             refused(recv_room(&mut kim.ws).await, "medium"),
@@ -3663,10 +3667,10 @@ async fn a_talk_is_held_to_the_servers_shortest_voice_packets() {
     recv_room(&mut kim.ws).await;
     recv_room(&mut sam.ws).await;
 
-    // High quality in 10 ms packets: 200 of 105 bytes are two seconds.
+    // High quality in 10 ms packets: 200 of 110 bytes are two seconds.
     kim.talk_start(&key, b"").await;
     recv_room(&mut sam.ws).await;
-    send_sound(&mut kim.ws, 200, 105).await;
+    send_sound(&mut kim.ws, 200, 110).await;
     for seq in 0..200 {
         assert_eq!(recv_audio(&mut sam.ws).await.seq, seq);
     }
@@ -3715,13 +3719,13 @@ async fn a_talk_is_held_to_the_servers_shortest_voice_packets() {
         }
     ));
 
-    // Standard quality in 10 ms packets, 75 bytes each, is well within
+    // Standard quality in 10 ms packets, 90 bytes each, is well within
     // the sound high quality may send. Of 200 at once, the 100 that two
     // seconds of 20 ms packets make get through.
     sam.talk_start(&key, b"").await;
     recv_room(&mut kim.ws).await;
     recv_room(&mut ana.ws).await;
-    send_sound(&mut sam.ws, 200, 75).await;
+    send_sound(&mut sam.ws, 200, 90).await;
     release(&mut sam.ws).await;
     recv_room(&mut kim.ws).await;
     recv_room(&mut ana.ws).await;
@@ -3736,10 +3740,10 @@ async fn a_talk_is_held_to_the_servers_shortest_voice_packets() {
     assert!((100..=130).contains(&heard.len()), "{}", heard.len());
     assert_eq!(heard[..100], (0..100).collect::<Vec<u32>>());
 
-    // High quality in 20 ms packets is whole: 100 of 165 bytes.
+    // High quality in 20 ms packets is whole: 100 of 175 bytes.
     ana.talk_start(&key, b"").await;
     recv_room(&mut kim.ws).await;
-    send_sound(&mut ana.ws, 100, 165).await;
+    send_sound(&mut ana.ws, 100, 175).await;
     for seq in 0..100 {
         assert_eq!(recv_audio(&mut kim.ws).await.seq, seq);
     }

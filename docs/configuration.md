@@ -229,12 +229,10 @@ counts instead of `motd` and `motd_file` until `hermod-server motd
 - `quality` (`"high"` to start with): the highest voice quality anyone
   talks at in the conversations this server hosts. It is one of
   `"minimal"`, `"ultra-low"`, `"very-low"`, `"low"`, `"medium"`,
-  `"standard"` and `"high"`. A channel's staff choose a lowest and a
-  highest quality within it, and each person chooses their own within
-  what the channel allows. A lower quality takes less of the server's
-  network, with one exception that the table shows: `medium` takes
-  more than `standard` in 40 ms packets. Owners can change this from
-  the apps.
+  `"standard"`, `"high"` and `"uhq"`. A channel's staff choose a range
+  within it. Each person chooses their own quality within that range.
+  Owners can change the server limit from the apps. To offer UHQ,
+  raise the limit to `"uhq"`. Automatic quality still starts at Standard.
 
   | Quality | Sound | One packet | Sent for each listener |
   |---------|-------|------------|------------------------|
@@ -242,12 +240,14 @@ counts instead of `motd` and `motd_file` until `hermod-server motd
   | `ultra-low` | Codec2, 1,600 bit/s, each packet twice | 120 ms | about 6 kbit/s |
   | `very-low` | Opus, 8 kbit/s, each packet twice | 60 ms | about 22 kbit/s |
   | `low` | Opus, 12 kbit/s, each packet twice | 60 ms | about 30 kbit/s |
-  | `medium` | Opus, 16 kbit/s, each packet twice | 40 ms | about 41 kbit/s |
-  | `standard` | Opus, 24 kbit/s | 10 ms | about 59 kbit/s |
-  | `standard` | Opus, 24 kbit/s | 20 ms | about 42 kbit/s |
-  | `standard` | Opus, 24 kbit/s | 40 ms | about 33 kbit/s |
-  | `high` | Opus, 48 kbit/s | 10 ms | about 83 kbit/s |
-  | `high` | Opus, 48 kbit/s | 20 ms | about 66 kbit/s |
+  | `medium` | Opus, 18 kbit/s, each packet twice | 40 ms | about 45 kbit/s |
+  | `standard` | Opus, 36 kbit/s | 10 ms | about 71 kbit/s |
+  | `standard` | Opus, 36 kbit/s | 20 ms | about 54 kbit/s |
+  | `standard` | Opus, 36 kbit/s | 40 ms | about 45 kbit/s |
+  | `high` | Opus, 52 kbit/s | 10 ms | about 87 kbit/s |
+  | `high` | Opus, 52 kbit/s | 20 ms | about 70 kbit/s |
+  | `uhq` | Opus, 72 kbit/s | 10 ms | about 107 kbit/s |
+  | `uhq` | Opus, 72 kbit/s | 20 ms | about 90 kbit/s |
 
   The last column is the sound with what sealing adds to each packet.
   The network's own headers come on top: about 67 bytes for each
@@ -257,11 +257,9 @@ counts instead of `motd` and `motd_file` until `hermod-server motd
 
   Below `standard`, each packet carries the packet before it too. A
   listener who loses one packet then hears it whole from the next
-  one. At `standard` and `high`, Opus puts a smaller copy of its own
-  in each packet, which does the same. So `medium` sends more data
-  than `standard` does in 40 ms packets. Choose `medium` or lower for
-  what it does on connections that lose packets, and for less data
-  choose `standard` with `packet_ms = 40`, or `low` or lower.
+  one. From `standard` up, Opus can put a smaller copy in the next
+  packet. Medium uses the same data as Standard in 40 ms packets,
+  trading clarity for a complete copy.
 
   The apps keep to the limit themselves: a device talks at its own
   choice, brought within the channel's range and then down to the
@@ -277,7 +275,7 @@ counts instead of `motd` and `motd_file` until `hermod-server motd
   sends in a second, and a quarter as much again, after two seconds'
   worth at once. In bytes a second that is 375 for
   `minimal`, 500 for `ultra-low`, 2,500 for `very-low`, 3,750 for
-  `low`, 5,000 for `medium` and for `standard`, and 7,500 for `high`.
+  `low`, 5,625 for `medium` and `standard`, 8,125 for `high` and 11,250 for `uhq`.
   The server drops the sound past that. An app that keeps to the
   limit never reaches it. The count is the same in packets of any
   length. It does not see an app that was changed to say one quality
@@ -299,8 +297,8 @@ counts instead of `motd` and `motd_file` until `hermod-server motd
   about 44 kbit/s more from the talker and the same increase to
   each person listening, with all overheads. Set `20` or `40` on a
   server with little outgoing bandwidth. With `40`, `standard` goes
-  in 40 ms packets and `high` in 20 ms ones, which are the longest it
-  has. A quality whose own packets are longer keeps them: `medium`
+  in 40 ms packets and `high` and `uhq` in 20 ms ones, the longest
+  they have. A quality whose own packets are longer keeps them: `medium`
   goes in 40 ms packets, `low` and `very-low` in 60 ms packets,
   `ultra-low` in 120 ms packets and `minimal` in 240 ms packets.
   Owners can change this from the apps.

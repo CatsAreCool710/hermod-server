@@ -75,7 +75,7 @@ const MOST_EARLY: usize = 100;
 
 /// What a talk may send in a room whose hub has not said what it
 /// allows: the most there is.
-const ANY_VOICE: (VoiceQuality, PacketLength) = (VoiceQuality::High, PacketLength::Ms10);
+const ANY_VOICE: (VoiceQuality, PacketLength) = (VoiceQuality::Uhq, PacketLength::Ms10);
 
 /// How long a link with no room open on it is kept. A device that
 /// leaves one room and opens another at the same server right after,

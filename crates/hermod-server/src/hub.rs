@@ -29,11 +29,11 @@ pub const ECHO_DELAY: Duration = Duration::from_millis(400);
 /// limit first.
 const ECHO_MAX_FRAMES: usize = (ECHO_SECONDS as usize + 5) * 1000 / FRAME_MS as usize;
 
-/// Most bytes of audio one echo recording keeps: the same time at 104
-/// kbit/s, more than the apps send at their highest quality: Opus at 48
-/// kbit/s in 10 ms frames, each sealed with up to 45 bytes more, is
-/// 84 kbit/s.
-const ECHO_MAX_BYTES: usize = (ECHO_SECONDS as usize + 5) * 13_000;
+/// Keep the same time allowance for bytes and frames, including the
+/// largest sealed UHQ packets at 100 packets a second.
+const ECHO_MAX_BYTES: usize = (ECHO_SECONDS as usize + 5)
+    * hermod_proto::moderation::VoiceQuality::Uhq
+        .bytes_a_second(hermod_proto::moderation::PacketLength::Ms10) as usize;
 
 /// How long a new device waits to be linked.
 pub const LINK_WAIT: Duration = Duration::from_secs(10 * 60);
@@ -784,6 +784,12 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn echo_holds_the_full_uhq_turn_and_its_drain() {
+        assert_eq!(ECHO_MAX_BYTES, (ECHO_SECONDS as usize + 5) * 13_500);
+        assert_eq!(ECHO_MAX_BYTES, ECHO_MAX_FRAMES * (90 + 45));
+    }
 
     fn text(n: usize) -> Outbound {
         Outbound::Text("x".repeat(n))

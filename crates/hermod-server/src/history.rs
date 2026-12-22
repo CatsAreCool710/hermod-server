@@ -566,7 +566,7 @@ mod tests {
     fn a_full_recording_goes_in_parts_that_each_fit_one_frame() {
         // A talk as long as the longest talk time limit, at the highest
         // quality in the shortest packets, is kept whole.
-        let packet = (hermod_proto::moderation::VoiceQuality::High
+        let packet = (hermod_proto::moderation::VoiceQuality::Uhq
             .packet_bytes(hermod_proto::moderation::PacketLength::Ms10)
             + hermod_proto::moderation::AUDIO_SEAL_ROOM) as usize;
         let mut r = Recording::new("r", 1, None, Vec::new(), 0);

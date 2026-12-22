@@ -1248,7 +1248,7 @@ backup_before_migrate = true
 # Talk time limit: how long one person can talk at a time, in seconds, at most 600.
 max_seconds = {max}
 # The highest voice quality anyone talks at in the conversations this server
-# hosts: minimal, ultra-low, very-low, low, medium, standard or high. A
+# hosts: minimal, ultra-low, very-low, low, medium, standard, high or uhq. A
 # lower one takes less of the server's network, but for medium, which
 # takes more than standard in 40 ms packets.
 quality = "high"
@@ -1761,6 +1761,12 @@ host = "{voice}"
         assert_eq!(c.server.bind, default_bind());
         assert_eq!(c.talk.max_seconds, 60);
         assert_eq!(c.runtime().voice_quality, VoiceQuality::High);
+        let top =
+            sample("ptt.example.org", false).replace("quality = \"high\"", "quality = \"uhq\"");
+        assert_eq!(
+            FileConfig::parse(&top).unwrap().runtime().voice_quality,
+            VoiceQuality::Uhq
+        );
         let low = sample("ptt.example.org", false)
             .replace("quality = \"high\"", "quality = \"Very low\"");
         assert_eq!(

@@ -566,7 +566,13 @@ mod tests {
         use crate::throttle::FRAME_BURST;
         use hermod_proto::AudioDown;
 
-        for (packets, size) in [(71, 105), (100, 165), (FRAME_BURST, 105)] {
+        for (packets, size) in [
+            (71, 105),
+            (100, 165),
+            (FRAME_BURST, 105),
+            (FRAME_BURST, 135),
+            (100, 225),
+        ] {
             let (global, tx, mut rx) = queue();
             for seq in 0..packets {
                 let frame = AudioDown {
