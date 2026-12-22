@@ -346,3 +346,11 @@ only to `localhost`, a name ending in `.localhost` or `.test`, or a
 private IP address; for any other host they insist on `wss://`. QUIC still
 uses the server's own certificate, which the apps take from the discovery
 document the test server serves.
+
+## Shared links
+
+Only `/open` goes to the server. The shared information follows the hash.
+Include the sample `location = /open` with `access_log off`. Route it
+and `/assets/open.js` to the same listener as the other web pages.
+Set `server.websocket_url` to the public endpoint if its host differs
+from the account domain so command-line invites use the right page.

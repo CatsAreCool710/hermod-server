@@ -1966,3 +1966,64 @@ async fn server_information_is_shown_and_the_optional_parts_are_off_by_default()
     let (_, sees) = site.get("/about/privacy", None).await;
     assert!(sees.contains("Federation is off"), "{sees}");
 }
+
+#[tokio::test]
+async fn opening_a_link_is_static_and_downloads_are_an_owner_choice() {
+    let site = start().await;
+    let response = site
+        .http
+        .get(format!("{}/open", site.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let policy = response.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(policy.contains("script-src 'sha384-") && !policy.contains("connect-src 'self'"));
+    assert!(response.headers().get("set-cookie").is_none());
+    let body = response.text().await.unwrap();
+    let (_, other) = site.get("/open?code=ignored", None).await;
+    assert!(body == other);
+    assert!(
+        body.contains("Open in Hermod")
+            && body.contains("Copy link")
+            && body.contains("<noscript>")
+    );
+    assert!(body.contains("integrity=\"sha384-") && !body.contains("Download Hermod"));
+    let (_, signup) = site.get("/signup?code=ignored", None).await;
+    assert!(!signup.contains("ignored"));
+    let kim = site.log_in("Kim").await;
+    let owner = site.log_in("Rae").await;
+    async fn change(site: &Site, user: &Browser, desktop: &str) -> StatusCode {
+        site.post(
+            "/admin/server",
+            Some(user),
+            &[
+                ("csrf", &user.csrf),
+                ("action", "downloads"),
+                ("desktop", desktop),
+            ],
+        )
+        .await
+        .status()
+    }
+    let url = "https://example.org/apps";
+    assert_eq!(change(&site, &kim, url).await, StatusCode::FORBIDDEN);
+    for bad in [
+        "javascript:alert(1)",
+        "http://example.org",
+        "https://example.org/open#invite",
+    ] {
+        change(&site, &owner, bad).await;
+        assert!(!site.get("/open", None).await.1.contains("Download Hermod"));
+    }
+    assert_eq!(change(&site, &owner, url).await, StatusCode::OK);
+    for path in ["/", "/open"] {
+        let (_, page) = site.get(path, None).await;
+        assert!(page.contains(url) && page.contains("Download Hermod"));
+    }
+    change(&site, &owner, "").await;
+    assert!(!site.get("/", None).await.1.contains("Download Hermod"));
+}

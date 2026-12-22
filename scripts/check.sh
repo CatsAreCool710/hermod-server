@@ -4,6 +4,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 cargo fmt --all --check
+if command -v node >/dev/null 2>&1; then
+    node crates/hermod-web/tests/open.cjs
+fi
 # Check resolved constructors even if a production crate imports an alias.
 # The protocol's compile-fail fixtures exercise this same deny list.
 # The CLI derive generates an allow for the entire Clippy style group.

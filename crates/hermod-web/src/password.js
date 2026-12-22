@@ -9,6 +9,15 @@
 
 (function () {
   const me = document.currentScript;
+  const invite = document.querySelector('form[data-opaque="signup"] input[name="invite"]');
+  if (invite && location.hash) {
+    const params = new URLSearchParams(location.hash.slice(1));
+    history.replaceState(null, "", location.pathname);
+    const code = params.get("invite");
+    if (params.size === 1 && code && /^[a-zA-Z0-9_-]{16,64}$/.test(code)) {
+      invite.value = code;
+    }
+  }
   let ready = null;
 
   // Loads the OPAQUE code once, checking the .wasm file's hash too.

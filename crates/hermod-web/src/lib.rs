@@ -8,6 +8,7 @@
 
 mod about;
 mod oauth;
+mod open;
 mod passkeys;
 mod password;
 mod reports;

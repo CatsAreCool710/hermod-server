@@ -2,17 +2,17 @@
 //! one-time login link (and QR code) to the app, and the admin page.
 //!
 //! Plain HTML forms, so they work with any browser and screen reader.
-//! Three pages run a script: log in, sign up and the password page, which
+//! The password pages run a script to log in, sign up and change passwords. They
 //! check passwords with OPAQUE in the browser (see [`crate::password`]) and
 //! use passkeys. Without JavaScript they say so and offer logging in with
-//! the app instead. Security:
+//! the app instead. The share page runs one pinned script to read its\n//! fragment locally. Security:
 //! - Sessions are random 256-bit tokens, stored hashed, in a
 //!   `__Host-` cookie that is `Secure`, `HttpOnly` and `SameSite=Strict`.
 //! - Every form a logged-in user sends carries a per-session CSRF value,
 //!   compared in constant time, and every POST must come from this site
 //!   (`Sec-Fetch-Site`, else `Origin`).
 //! - A strict Content-Security-Policy (no scripts at all, except this
-//!   site's own on those three pages, checked by Subresource Integrity), no
+//!   site's own on those pages, checked by Subresource Integrity), no
 //!   framing, no referrer (login links carry a token), and nothing is
 //!   cached.
 //! - Log-in and sign-up attempts are rate limited per client address.
@@ -52,6 +52,8 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/", get(home))
         .route("/style.css", get(style))
+        .route("/open", get(crate::open::page))
+        .route("/assets/open.js", get(crate::open::script))
         .route("/assets/opaque.js", get(password::glue))
         .route("/assets/opaque_bg.wasm", get(password::wasm))
         .route("/assets/password.js", get(password::page_script))
@@ -561,6 +563,7 @@ async fn home(State(state): State<AppState>, jar: CookieJar) -> Response {
                 p class="lead" { "This is the push-to-talk server for " strong { (domain) } "." }
             }
             (crate::about::facts(&state, &about, mode, true))
+            (crate::open::Downloads::load(&state).await.links())
             p { a href="/about" { "More about this server" } ", and what it can and cannot see." }
             div class="card" {
                 @if let Some(s) = &s {

@@ -222,7 +222,11 @@ hermod-server invite revoke ID
   these), or "No unused invites."
 - `invite revoke ID` revokes one, by the number `invite list` shows.
 
-The link looks like `hermod://invite?domain=example.org&code=CODE`, with
+With web pages on, the link looks like
+`https://example.org/open#invite?domain=example.org&code=CODE`.
+Opening the page does not redeem the invitation. The visitor can choose
+**Create an account here** and review the sign-up form before sending it.
+Without web pages the link is `hermod://invite?domain=example.org&code=CODE`, with
 `&server=` and the WebSocket address added when `[server] websocket_url`
 is set. Pass on the link, or the code with the server's address. An
 invite works like a password until it is used up, so send it privately.

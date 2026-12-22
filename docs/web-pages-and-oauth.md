@@ -210,7 +210,8 @@ Every page is sent with:
 - A Content-Security-Policy that allows no scripts at all, no framing, no
   base URL, and forms only to this site:
   `default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`.
-- On password pages only, the same with `script-src 'self'
+- On the link page, only the script with its pinned SHA-384 digest may run. It has no network access through script requests.
+- On password pages, the same with `script-src 'self'
   'wasm-unsafe-eval'` and `connect-src 'self'` added, and the scripts
   checked by Subresource Integrity.
 - `Referrer-Policy: no-referrer`, since login links carry a token.
@@ -304,3 +305,16 @@ On `/signup`, paste an invite into **Invite code**. Even a closed server accepts
 **Delete your account** lists which channels will end, pass to a successor or stay with other Owners. Enter your account name, password and any second step. Logged-in devices can stop deletion during the shared reset wait. The server checks the review again at execution. A changed review cancels deletion. Completed deletion cannot be undone. App deletion still requires the device signature and prior ownership settlement.
 
 Staff can close an account from `/admin`. They see the verification date on the account page. Owners can change verification, reset, wait, address limit and server rules and send test mail. SMTP credentials stay on the host.
+
+## Shared links
+
+Only `/open` goes to the server. The shared information follows the hash.
+The heading names the destination from the fragment. The script clears
+the address bar and tries once to open the app. **Open in Hermod** tries
+again. **Copy link** copies the app form for a portable copy. For a
+server invite, **Create an account here** takes the code to `/signup`
+in a fragment. Neither page uses the query string for link details.
+
+Owners can set **App downloads** under **Branding** on `/admin/server`.
+Use public HTTPS addresses without a login, query or fragment. Both are
+empty at first. A saved address appears here and on the home page.

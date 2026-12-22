@@ -533,13 +533,14 @@ pub async fn forget_device(
 }
 
 /// The link an invitation's code goes out in.
-pub fn invite_link(config: &Config, code: &str) -> String {
+pub fn invite_link(config: &Config, code: &str, web: bool) -> String {
+    let origin = web.then(|| crate::web_base(config, &Default::default()));
     InviteLink {
         domain: config.domain.clone(),
         server: config.websocket_url.clone(),
         code: code.to_string(),
     }
-    .to_string()
+    .share(origin.as_deref())
 }
 
 /// Who asks about invitations.
@@ -593,7 +594,7 @@ pub async fn invite(
                 .create_invite(Some(who.user_id), uses, days)
                 .await?;
             Ok(Ok(ServerMessage::InviteCreated {
-                link: invite_link(&state.config, &made.code),
+                link: invite_link(&state.config, &made.code, state.web_login),
                 invite: made.info,
                 code: made.code,
             }))
@@ -630,6 +631,7 @@ pub use crate::clock::when;
 pub async fn invite_command(
     db: &Db,
     config: &Config,
+    web: bool,
     request: InviteRequest,
 ) -> anyhow::Result<String> {
     match request {
@@ -648,7 +650,7 @@ pub async fn invite_command(
                 id = made.info.id,
                 until = when(made.info.expires_at),
                 code = made.code,
-                link = invite_link(config, &made.code),
+                link = invite_link(config, &made.code, web),
             ))
         }
         InviteRequest::List => {

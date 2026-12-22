@@ -39,15 +39,15 @@ pub(crate) const SCRIPT_CSP: &str = "default-src 'none'; script-src 'self' 'wasm
 
 /// A served file: its bytes, type, address (with its hash, so a new
 /// version is never mixed with an old cached one) and SRI hash.
-struct Asset {
+pub(crate) struct Asset {
     bytes: &'static [u8],
     content_type: &'static str,
-    url: String,
-    integrity: String,
+    pub(crate) url: String,
+    pub(crate) integrity: String,
 }
 
 impl Asset {
-    fn new(path: &str, bytes: &'static [u8], content_type: &'static str) -> Self {
+    pub(crate) fn new(path: &str, bytes: &'static [u8], content_type: &'static str) -> Self {
         use base64::Engine;
         use sha2::{Digest, Sha384};
         let hash = Sha384::digest(bytes);
@@ -64,7 +64,7 @@ impl Asset {
         }
     }
 
-    fn response(&self) -> Response {
+    pub(crate) fn response(&self) -> Response {
         (
             [
                 (header::CONTENT_TYPE, self.content_type),

@@ -6739,6 +6739,7 @@ async fn members_invite_only_if_the_server_lets_them() {
     let text = hermod_server::accounts::invite_command(
         &server.db,
         &runtime,
+        false,
         Create {
             uses: Some(2),
             days: None,
@@ -6746,11 +6747,31 @@ async fn members_invite_only_if_the_server_lets_them() {
     )
     .await
     .unwrap();
+    assert!(text.contains("hermod://invite?domain=example.org"));
+    let shared = hermod_server::accounts::invite_command(
+        &server.db,
+        &runtime,
+        true,
+        Create {
+            uses: Some(1),
+            days: None,
+        },
+    )
+    .await
+    .unwrap();
+    let url = shared
+        .lines()
+        .find_map(|line| line.strip_prefix("Link: "))
+        .unwrap();
+    assert!(url.starts_with("https://ptt.example.org/open#invite?domain=example.org&"));
+    let parsed = url.parse::<hermod_proto::InviteLink>().unwrap();
+    assert_eq!(parsed.server.as_deref(), Some("wss://ptt.example.org/ws"));
     assert!(
-        text.contains("hermod://invite?domain=example.org"),
-        "{text}"
+        shared
+            .lines()
+            .any(|line| line.strip_prefix("Code: ") == Some(&parsed.code))
     );
-    let text = hermod_server::accounts::invite_command(&server.db, &runtime, List)
+    let text = hermod_server::accounts::invite_command(&server.db, &runtime, false, List)
         .await
         .unwrap();
     assert!(
@@ -6758,7 +6779,7 @@ async fn members_invite_only_if_the_server_lets_them() {
         "{text}"
     );
     assert!(
-        hermod_server::accounts::invite_command(&server.db, &runtime, Revoke { id: 999 })
+        hermod_server::accounts::invite_command(&server.db, &runtime, false, Revoke { id: 999 })
             .await
             .is_err()
     );

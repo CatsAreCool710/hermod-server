@@ -1186,16 +1186,42 @@ fn invitations_from_the_command_line() {
         &["invite", "create", "--uses", "2", "--days", "3"],
         None,
     );
-    assert!(made.contains("Invite 1: 2 people can sign up"), "{made}");
-    assert!(
-        made.contains("hermod://invite?domain=example.org"),
-        "{made}"
-    );
+    assert!(made.contains("Invite 1: 2 people can sign up"));
+    let link = made
+        .lines()
+        .find_map(|line| line.strip_prefix("Link: "))
+        .unwrap();
+    let prefix = if cfg!(feature = "web") {
+        "https://example.org/open#invite?domain=example.org&code="
+    } else {
+        "hermod://invite?domain=example.org&code="
+    };
+    let code = made
+        .lines()
+        .find_map(|line| line.strip_prefix("Code: "))
+        .unwrap();
+    assert!(hermod_proto::valid_invite_code(code));
+    assert!(link.strip_prefix(prefix) == Some(code));
     let listed = ok(&config, &["invite", "list"], None);
     assert!(listed.contains("created by the command line"), "{listed}");
     ok(&config, &["invite", "revoke", "1"], None);
     assert!(!ok(&config, &["invite", "list"], None).contains("created by the command line"));
     assert!(fails(&config, &["invite", "revoke", "1"]).contains("There is no invite"));
+
+    std::fs::write(
+        &config,
+        "[server]\ndomain='example.org'\n[web]\nenabled=false\n",
+    )
+    .unwrap();
+    let off = ok(&config, &["invite", "create"], None);
+    let code = off
+        .lines()
+        .find_map(|line| line.strip_prefix("Code: "))
+        .unwrap();
+    assert!(hermod_proto::valid_invite_code(code));
+    assert!(off.lines().any(|line| {
+        line.strip_prefix("Link: hermod://invite?domain=example.org&code=") == Some(code)
+    }));
 }
 
 #[test]
