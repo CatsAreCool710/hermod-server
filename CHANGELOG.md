@@ -4,6 +4,8 @@ What changed in each release of the Hermod server. Each version starts with Brea
 
 ## [0.1.0] Unreleased
 
+- Let public apps use private callbacks with PKCE S256 for account access. Continue sign-up through email verification to app approval and return pending requests without issuing a login.
+
 - Offer HTTPS invites and a script-pinned sharing page. Owners can add public desktop and Android download links to the home and sharing pages.
 
 - Allow `config check` while the service is running. Validate listener addresses and QUIC files without binding ports. Setup and startup still check port availability.

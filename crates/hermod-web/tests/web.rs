@@ -2027,3 +2027,101 @@ async fn opening_a_link_is_static_and_downloads_are_an_owner_choice() {
     change(&site, &owner, "").await;
     assert!(!site.get("/", None).await.1.contains("Download Hermod"));
 }
+#[tokio::test]
+async fn app_email_signup_keeps_the_request_across_code_corrections() {
+    use hermod_server::email::Settings;
+    let (settings, stub) = Settings::for_test();
+    let site = start_with_email(settings.clone()).await;
+    site.db
+        .change_email_policy(
+            &settings,
+            None,
+            hermod_proto::email::Change {
+                require: Some(true),
+                rules: Some("Be kind.".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let invite = site.db.create_invite(None, 1, 1).await.unwrap();
+    let redirect = "fail.terrible.dev.hermod:/callback";
+    let (app, _) = site
+        .db
+        .register_client("Test app", "", &[redirect.into()], "read account", false)
+        .await
+        .unwrap();
+    let next = format!(
+        "/oauth/authorize?response_type=code&client_id={app}&redirect_uri=fail.terrible.dev.hermod%3A%2Fcallback&scope=read+account&state=abc&code_challenge_method=S256&code_challenge={}",
+        hermod_proto::to_b64(&[2; 32])
+    );
+    let (client, request) = hermod_opaque::register_start(PASSWORD).unwrap();
+    let mut data = serde_json::json!({"username":"Bo","invite":invite.code,"email":"bo@example.org","request":hermod_proto::to_b64(&request)});
+    assert_ne!(
+        site.json("/signup/start", None, data.clone()).await.0,
+        StatusCode::OK
+    );
+    data["rules"] = 1.into();
+    let (status, start) = site.json("/signup/start", None, data).await;
+    assert_eq!(status, StatusCode::OK);
+    let reply = hermod_proto::from_b64(start["response"].as_str().unwrap()).unwrap();
+    let record = hermod_proto::to_b64(&client.finish(PASSWORD, &reply).unwrap());
+    let page = site
+        .post(
+            "/signup",
+            None,
+            &[
+                ("username", "Bo"),
+                ("signup_id", start["id"].as_str().unwrap()),
+                ("record", &record),
+                ("next", &next),
+            ],
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("Send again") && page.contains("autofocus") && !page.contains("<script"));
+    assert!(!page.contains("bo@example.org") && !page.contains(&invite.code));
+    assert!(site.db.find_user("Bo").await.unwrap().is_none());
+    let code = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some((_, message)) = stub.messages().await.last() {
+                return message.split_once("\r\n\r\n").unwrap().1.trim().to_string();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let step = field(&page, "continuation");
+    let again = site
+        .post(
+            "/signup/code",
+            None,
+            &[
+                ("action", "check"),
+                ("username", "Bo"),
+                ("code", "bad"),
+                ("continuation", &step),
+            ],
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(field(&again, "continuation") == step);
+    let body = [
+        ("action", "check"),
+        ("username", "Bo"),
+        ("code", code.as_str()),
+        ("continuation", &step),
+    ];
+    let done = site.post("/signup/code", None, &body).await;
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    assert_eq!(done.headers()["location"], next);
+    assert!(done.headers().contains_key("set-cookie"));
+    let retry = site.post("/signup/code", None, &body).await;
+    assert!(!retry.headers().contains_key("set-cookie"));
+}

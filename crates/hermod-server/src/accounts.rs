@@ -18,6 +18,28 @@ use crate::{AppState, Config, admin};
 /// which account.
 const LOOKS_LIKE_ANOTHER: &str = "That name looks too much like the name of an account that already exists. Choose another name.";
 
+/// Carry the authorization request through a sign-up code, for the
+/// lifetime of one login step. No email address or code is kept here.
+pub fn await_signup_email(
+    state: &AppState,
+    account: &Account,
+    next: String,
+) -> Result<String, AuthError> {
+    state.auth.put(Step::WebSignup {
+        user: account.id,
+        name: account.username.clone(),
+        next,
+    })
+}
+
+/// Take the continuation once, after verification of the same name.
+pub fn signup_verified(state: &AppState, id: &str, username: &str) -> Option<(i64, String)> {
+    let Step::WebSignup { user, name, next } = state.auth.take(id)? else {
+        return None;
+    };
+    (name == username).then_some((user, next))
+}
+
 /// A sign-up that went through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signed {

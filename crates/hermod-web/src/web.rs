@@ -5,7 +5,8 @@
 //! The password pages run a script to log in, sign up and change passwords. They
 //! check passwords with OPAQUE in the browser (see [`crate::password`]) and
 //! use passkeys. Without JavaScript they say so and offer logging in with
-//! the app instead. The share page runs one pinned script to read its\n//! fragment locally. Security:
+//! the app instead. The share page runs one pinned script to read its
+//! fragment locally. Security:
 //! - Sessions are random 256-bit tokens, stored hashed, in a
 //!   `__Host-` cookie that is `Secure`, `HttpOnly` and `SameSite=Strict`.
 //! - Every form a logged-in user sends carries a per-session CSRF value,
@@ -586,6 +587,8 @@ async fn home(State(state): State<AppState>, jar: CookieJar) -> Response {
 
 #[derive(Deserialize)]
 struct SignupForm {
+    #[serde(default)]
+    next: String,
     username: String,
     #[serde(default)]
     note: String,
@@ -602,6 +605,7 @@ fn signup_form(
     state: &AppState,
     policy: &hermod_proto::email::Policy,
     mode: SignupMode,
+    next: &str,
     name: &str,
     note: &str,
     f: Flash,
@@ -627,6 +631,7 @@ fn signup_form(
                     p { "An Admin reads each request. You can log in once they approve yours." }
                 }
                 form class="card" method="post" action="/signup" data-opaque="signup" {
+                    @if !next.is_empty(){input type="hidden" name="next" value=(next);}
                     input type="hidden" name="signup_id" value="";
                     label for="invite" {"Invite code" @if mode!=SignupMode::Closed {" (optional)"}}
                     input id="invite" name="invite" type="text" autocomplete="off" spellcheck="false" required[mode==SignupMode::Closed];
@@ -669,22 +674,60 @@ fn signup_form(
                         button type="submit" class="primary" { (title) }
                     }
                 }
-                p { "Already have an account? " a href="/login" { "Log in" } "." }
+                p { "Already have an account? " a href=(if next.is_empty(){"/login".into()}else{login_url(next)}) { "Log in" } "." }
                 (password::scripts())
         },
     ))
 }
 
+fn login_hint(next: &str) -> String {
+    after_login(next)
+        .strip_prefix("/oauth/authorize?")
+        .and_then(|q| url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "login_hint"))
+        .map(|(_, v)| v.into_owned())
+        .filter(|n| n.chars().count() <= 32 && !n.contains('@') && !n.chars().any(char::is_control))
+        .unwrap_or_default()
+}
+
 async fn signup_page(State(state): State<AppState>) -> Response {
+    signup_for_app(&state, "").await
+}
+
+pub(crate) async fn signup_for_app(state: &AppState, next: &str) -> Response {
     let mode = state.db().signup_mode().await.unwrap_or_default();
     let Ok(policy) = state.email_policy().await else {
         return forbidden();
     };
-    signup_form(&state, &policy, mode, "", "", Flash::None)
+    signup_form(
+        state,
+        &policy,
+        mode,
+        next,
+        &login_hint(next),
+        "",
+        Flash::None,
+    )
+}
+
+fn waiting_for_admin(app: crate::oauth::AppSignup) -> Response {
+    let mut result = page(
+        "Request sent",
+        None,
+        html! {
+            p role="status" {"Your request is waiting for an Admin. Log in after it is approved."}
+            p {a href=(&app.pending) {"Return to Hermod"}}
+        },
+    )
+    .into_response();
+    if let Ok(refresh) = HeaderValue::from_str(&format!("0; url={}", app.pending)) {
+        result.headers_mut().insert("refresh", refresh);
+    }
+    result
 }
 
 async fn signup(
     State(state): State<AppState>,
+    jar: CookieJar,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Form(form): Form<SignupForm>,
@@ -700,7 +743,21 @@ async fn signup(
     let Ok(policy) = state.email_policy().await else {
         return forbidden();
     };
-    let again = |f: Flash| signup_form(&state, &policy, mode, &form.username, &form.note, f);
+    let app = crate::oauth::app_signup(&state, &form.next).await;
+    if !form.next.is_empty() && app.is_none() {
+        return forbidden();
+    }
+    let again = |f: Flash| {
+        signup_form(
+            &state,
+            &policy,
+            mode,
+            &form.next,
+            &form.username,
+            &form.note,
+            f,
+        )
+    };
     let record = hermod_proto::from_b64(&form.record).filter(|r| !r.is_empty());
     let (Some(record), false) = (record, form.signup_id.is_empty()) else {
         return again(Flash::Problem(NEEDS_SCRIPT_SIGNUP.into()));
@@ -710,7 +767,13 @@ async fn signup(
             Ok(accounts::Signed::Active(account)) => (account, false),
             Ok(accounts::Signed::Pending(account)) => (account, true),
             Ok(accounts::Signed::Verifying(account)) => {
-                return mail::code(&account.username, false, None);
+                let step = match app {
+                    Some(app) => {
+                        accounts::await_signup_email(&state, &account, app.next).unwrap_or_default()
+                    }
+                    None => String::new(),
+                };
+                return mail::code(&account.username, false, None, &step);
             }
             Err(accounts::SignupError::Internal(e)) => return internal(e),
             Err(accounts::SignupError::Problem {
@@ -719,6 +782,12 @@ async fn signup(
             }) => return again(Flash::Field("username", message)),
             Err(e) => return again(Flash::Problem(capitalize(&e.to_string()))),
         };
+    if let Some(app) = app {
+        if pending {
+            return waiting_for_admin(app);
+        }
+        return security::logged_in(&state, &addr, jar, &account, &app.next, "web sign-up").await;
+    }
     let address = format!("{}@{}", account.username, state.config().domain);
     if pending {
         page(
@@ -834,7 +903,7 @@ pub(crate) fn login_form(reset: bool, name: &str, next: &str, f: Flash) -> Respo
             }
             p { "Is the app logged in as you on another device? " a href=(app_login) { "Log in with the app" } "." }
             @if reset {p {a href="/reset" {"Forgot password"}}}
-            p { "No account yet? " a href="/signup" { "Sign up" } "." }
+            p { "No account yet? " a href=(if next.strip_prefix("/oauth/authorize?").is_some_and(|q|url::form_urlencoded::parse(q.as_bytes()).any(|(k,v)|k=="scope" && v.split_whitespace().any(|scope|scope=="account"))) {format!("{next}&prompt=create")}else{"/signup".into()}) { "Sign up" } "." }
             (password::scripts())
         },
     ))
@@ -852,7 +921,7 @@ async fn login_page(
     let next = if next == "/account" { "" } else { next };
     login_form(
         state.email_policy().await.is_ok_and(|p| p.password_reset),
-        "",
+        &login_hint(next),
         next,
         Flash::None,
     )

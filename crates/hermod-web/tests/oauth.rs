@@ -75,7 +75,7 @@ fn challenge() -> String {
 fn field(page: &str, name: &str) -> String {
     let at = page
         .find(&format!("name=\"{name}\" value=\""))
-        .unwrap_or_else(|| panic!("no {name} in {page}"));
+        .unwrap_or_else(|| panic!("missing form field {name}"));
     let rest = &page[at + name.len() + 15..];
     rest[..rest.find('"').unwrap()].to_string()
 }
@@ -731,4 +731,222 @@ async fn apps_get_only_what_they_registered_and_must_use_pkce() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
+}
+
+const PHONE: &str = "fail.terrible.dev.hermod:/callback";
+async fn phone_app(site: &Site) -> String {
+    let (status, app) = site
+        .register(
+            &serde_json::json!({
+                "client_name":"Test app", "redirect_uris":PHONE, "scopes":"read account",
+                "token_endpoint_auth_method":"none"
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    app["client_id"].as_str().unwrap().to_string()
+}
+fn phone_request(site: &Site, client: &str) -> String {
+    site.authorize_url(client, "read account", true).replace(
+        "http%3A%2F%2F127.0.0.1%3A54321%2Fcallback",
+        "fail.terrible.dev.hermod%3A%2Fcallback",
+    )
+}
+#[tokio::test]
+async fn phone_requires_public_s256_and_an_exact_single_use_exchange() {
+    let site = start().await;
+    let id = phone_app(&site).await;
+    for uri in [
+        PHONE,
+        "https://example.net/callback",
+        "hermod:/callback",
+        "net.example://host/callback",
+    ] {
+        let mut app = serde_json::json!({"client_name":"Test app","redirect_uris":uri,"scopes":"read account"});
+        if uri != PHONE {
+            app["token_endpoint_auth_method"] = "none".into();
+        }
+        assert_eq!(
+            site.register(&app.to_string()).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    let cookie = site.browser_as("Kim").await;
+    let url = phone_request(&site, &id);
+    for bad in [
+        url.replace("S256", "plain"),
+        url.split("&code_challenge=").next().unwrap().to_string(),
+        url.replace("%2Fcallback", "%2Fother"),
+    ] {
+        let page = site
+            .http
+            .get(bad)
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert!(!page.text().await.unwrap().contains("Allow Test app"));
+    }
+    let exchange = |code: String, verifier: &str, redirect: &str| {
+        site.http
+            .post(format!("{}/oauth/token", site.base))
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("client_id", &id),
+                ("redirect_uri", redirect),
+                ("code", &code),
+                ("code_verifier", verifier),
+            ])
+            .send()
+    };
+    for (verifier, redirect, ok) in [
+        (VERIFIER, PHONE, true),
+        (
+            "wrong-verifier-that-is-long-enough-to-be-a-verifier",
+            PHONE,
+            false,
+        ),
+        (VERIFIER, "fail.terrible.dev.hermod:/other", false),
+    ] {
+        let page = site
+            .http
+            .get(&url)
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(page.contains("Allow Test app"));
+        let csrf = field(&page, "csrf");
+        let done = site
+            .http
+            .post(&url)
+            .header("cookie", &cookie)
+            .form(&[("csrf", csrf.as_str()), ("decision", "allow")])
+            .send()
+            .await
+            .unwrap();
+        let back = url::Url::parse(done.headers()["location"].to_str().unwrap()).unwrap();
+        assert_eq!(&back[..url::Position::AfterPath], PHONE);
+        let code = back
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        assert_eq!(
+            exchange(code.clone(), verifier, redirect)
+                .await
+                .unwrap()
+                .status()
+                .is_success(),
+            ok
+        );
+        assert!(
+            !exchange(code, VERIFIER, PHONE)
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+    }
+}
+
+#[tokio::test]
+async fn phone_signup_continues_to_consent_or_reports_approval() {
+    let site = start().await;
+    let id = phone_app(&site).await;
+    let url = format!("{}&login_hint=Sam", phone_request(&site, &id));
+    let login = site.http.get(&url).send().await.unwrap();
+    let to = login.headers()["location"].to_str().unwrap();
+    let login = site
+        .http
+        .get(format!("{}{to}", site.base))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(field(&login, "username"), "Sam");
+    for (name, mode) in [
+        ("Sam", hermod_proto::SignupMode::Open),
+        ("Ana", hermod_proto::SignupMode::Approval),
+    ] {
+        site.db.set_signup_mode(mode).await.unwrap();
+        let page = site
+            .http
+            .get(format!("{url}&prompt=create"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let next = field(&page, "next");
+        assert_eq!(
+            next.replace("&amp;", "&"),
+            url.strip_prefix(&site.base).unwrap()
+        );
+        let (client, request) = hermod_opaque::register_start(PASSWORD).unwrap();
+        let start = site
+            .http
+            .post(format!("{}/signup/start", site.base))
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({"username":name,"request":hermod_proto::to_b64(&request)})
+                    .to_string(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .json_value()
+            .await;
+        let reply = hermod_proto::from_b64(start["response"].as_str().unwrap()).unwrap();
+        let record = hermod_proto::to_b64(&client.finish(PASSWORD, &reply).unwrap());
+        let done = site
+            .http
+            .post(format!("{}/signup", site.base))
+            .form(&[
+                ("username", name),
+                ("signup_id", start["id"].as_str().unwrap()),
+                ("record", &record),
+                ("next", &next.replace("&amp;", "&")),
+            ])
+            .send()
+            .await
+            .unwrap();
+        if name == "Sam" {
+            assert_eq!(done.status(), StatusCode::SEE_OTHER);
+            let cookie = done.headers()["set-cookie"]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap();
+            let authorize = done.headers()["location"].to_str().unwrap();
+            let consent = site
+                .http
+                .get(format!("{}{authorize}", site.base))
+                .header("cookie", cookie)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(consent.contains("Allow Test app") && consent.contains("Sam"));
+        } else {
+            assert!(!done.headers().contains_key("set-cookie"));
+            let page = done.text().await.unwrap();
+            assert!(
+                page.contains("waiting for an Admin")
+                    && page.contains("error=approval_pending")
+                    && page.contains("state=xyz")
+            );
+        }
+    }
 }

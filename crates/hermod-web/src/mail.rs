@@ -12,15 +12,16 @@ fn text(title: &str, message: &str) -> Response {
 }
 
 pub(super) async fn resume() -> Response {
-    code("", false, None)
+    code("", false, None, "")
 }
 
-pub(super) fn code(username: &str, reset: bool, issue: Option<&str>) -> Response {
+pub(super) fn code(username: &str, reset: bool, issue: Option<&str>, step: &str) -> Response {
     let action = if reset { "/reset" } else { "/signup/code" };
     page("Enter the code we emailed to you",None,html!{
         @if reset {p {"If that address belongs to the account, a code is on its way."}}
         @if let Some(problem)=issue {p role="alert" {(problem)}}
         form class="card" method="post" action=(action) {
+            @if !step.is_empty(){input type="hidden" name="continuation" value=(step);}
             @if username.is_empty(){
                 label for="check-username" {"Account name"}
                 input id="check-username" name="username" required autocomplete="username";
@@ -33,6 +34,7 @@ pub(super) fn code(username: &str, reset: bool, issue: Option<&str>) -> Response
             button type="submit" {"Verify code"}
         }
         form class="card" method="post" action=(action) {
+            @if !step.is_empty(){input type="hidden" name="continuation" value=(step);}
             @if username.is_empty(){
                 label for="send-username" {"Account name"}
                 input id="send-username" name="username" required autocomplete="username";
@@ -50,6 +52,7 @@ pub(super) fn code(username: &str, reset: bool, issue: Option<&str>) -> Response
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub(super) struct MailForm {
+    continuation: String,
     action: String,
     username: String,
     email: String,
@@ -71,6 +74,7 @@ pub(super) struct MailForm {
 
 pub(super) async fn signup_code(
     State(state): State<AppState>,
+    jar: CookieJar,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Form(form): Form<MailForm>,
@@ -94,6 +98,40 @@ pub(super) async fn signup_code(
         .email_public(&state.client_addr(peer, &headers), action)
         .await
     {
+        Event::SignupVerified { pending } if !form.continuation.is_empty() => {
+            if let Some((user, next)) = accounts::signup_verified(&state, &form.continuation, &name)
+                && let Some(app) = crate::oauth::app_signup(&state, &next).await
+            {
+                if pending {
+                    return waiting_for_admin(app);
+                }
+                if let Ok(Some(account)) = state.db().find_user(&name).await
+                    && account.id == user
+                    && !account.disabled
+                {
+                    return security::logged_in(
+                        &state,
+                        &state.client_addr(peer, &headers),
+                        jar,
+                        &account,
+                        &app.next,
+                        "web sign-up",
+                    )
+                    .await;
+                }
+            }
+            if pending {
+                text(
+                    "Request sent",
+                    "Your request is waiting for an Admin. Log in after it is approved.",
+                )
+            } else {
+                text(
+                    "Account created",
+                    "Email verified. The app request expired. Log in from Hermod.",
+                )
+            }
+        }
         Event::SignupVerified { pending: true } => text(
             "Request sent",
             "Email verified. Your request is waiting for an Admin.",
@@ -101,8 +139,8 @@ pub(super) async fn signup_code(
         Event::SignupVerified { pending: false } => {
             text("Account created", "Email verified. You can log in now.")
         }
-        Event::SignupCode { .. } => code(&name, false, None),
-        Event::Problem { message } => code(&name, false, Some(&message)),
+        Event::SignupCode { .. } => code(&name, false, None, &form.continuation),
+        Event::Problem { message } => code(&name, false, Some(&message), &form.continuation),
         _ => forbidden(),
     }
 }
@@ -158,7 +196,7 @@ pub(super) async fn reset(
         .email_public(&state.client_addr(peer, &headers), action)
         .await
     {
-        Event::ResetRequested => code(&name, true, None),
+        Event::ResetRequested => code(&name, true, None, ""),
         Event::ResetVerified { ticket, second } => password::with_scripts(page(
             "Set a new password",
             None,
@@ -190,7 +228,7 @@ pub(super) async fn reset(
                 utc_words(applies_at)
             ),
         ),
-        Event::Problem { message } => code(&name, true, Some(&message)),
+        Event::Problem { message } => code(&name, true, Some(&message), ""),
         _ => forbidden(),
     }
 }

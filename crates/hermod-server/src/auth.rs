@@ -35,6 +35,13 @@ const TOTP_STEP: u64 = 30;
 
 /// What a login remembers between its steps.
 pub(crate) enum Step {
+    /// The creator of this exact account can continue to app consent
+    /// after email verification. A resumed code by itself cannot log in.
+    WebSignup {
+        user: i64,
+        name: String,
+        next: String,
+    },
     WebReview {
         session: i64,
         snapshot: hermod_proto::record::Digest,
